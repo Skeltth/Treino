@@ -1,0 +1,1290 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Treino de reflexo e leitura em VR</title>
+<meta name="claude:search" content="Treinador em realidade virtual (WebXR) para o navegador do Meta Quest, com um boneco de papelão. Treina reflexo socando alvos, defesa e esquiva contra golpes com fintas, leitura de linguagem corporal e de ambiente com situações e perguntas, e localização de pontos de acupressão para autocuidado. Também roda no computador com mouse e teclado.">
+<style>
+:root{color-scheme:dark;--bg:#14110d;--ink:#f3eadb;--card:#c8a26b;--acc:#ff5a36;--mut:#b9ab95}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 "Archivo",system-ui,sans-serif;overflow:hidden}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+#hud{position:fixed;inset:auto 0 0 0;padding:12px 16px;background:linear-gradient(transparent,#14110dee 35%);display:flex;flex-wrap:wrap;gap:10px;align-items:center;z-index:2}
+#hud h1{font-size:20px;margin:0 12px 0 0;line-height:1.1}
+#hud button{font:600 16px/1 inherit;padding:12px 18px;min-height:44px;border-radius:8px;border:0;background:var(--acc);color:#fff;cursor:pointer}
+#hud button.sec{background:#3a3129;color:var(--ink)}
+#hud p{margin:0;color:var(--mut);font-size:14px;flex:1 1 320px}
+#msg{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:#000a;padding:8px 14px;border-radius:8px;font-size:14px;z-index:2;display:none}
+canvas{display:block}
+</style>
+</head>
+<body>
+<div id="msg"></div>
+<div id="hud">
+  <h1>Treino de reflexo e leitura</h1>
+  <button id="ar">Entrar com a minha sala</button>
+  <button id="vr" class="sec">Entrar em VR (sala virtual)</button>
+  <button id="help" class="sec">Como usar</button>
+  <p id="hint">No Quest: "Entrar com a minha sala" mostra seu quarto pelas câmeras, com o boneco no meio dele. No computador: clique no painel, clique nos alvos pra socar, A/D esquiva, S abaixa, segure Espaço pra guarda.</p>
+</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+{
+// ------------------------------------------------------------------ básico
+const $ = s => document.querySelector(s);
+const msg = t => { const m = $('#msg'); m.textContent = t; m.style.display = 'block'; clearTimeout(msg.t); msg.t = setTimeout(() => m.style.display = 'none', 3500); };
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1b1712);
+const BG = scene.background, FOG = new THREE.Fog(0x1b1712, 6, 14); scene.fog = FOG;
+const envObjs = [];
+function setAR(on) { scene.background = on ? null : BG; scene.fog = on ? null : FOG; renderer.setClearColor(0x000000, on ? 0 : 1); envObjs.forEach(o => o.visible = !on); }
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 50);
+camera.position.set(0, 1.6, 0);
+scene.add(camera);
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+scene.add(new THREE.HemisphereLight(0xfff1dc, 0x3a2e22, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2); sun.position.set(2, 4, 2); scene.add(sun);
+// chão de academia
+{
+  const g = new THREE.PlaneGeometry(14, 14); g.rotateX(-Math.PI / 2);
+  const floor = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: 0x2b241c, roughness: 1 })); scene.add(floor);
+  const grid = new THREE.GridHelper(14, 28, 0x5a4a38, 0x3a3027); grid.position.y = 0.002; scene.add(grid);
+  envObjs.push(floor, grid);
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.55, 0.6, 48), new THREE.MeshBasicMaterial({ color: 0xff5a36, side: THREE.DoubleSide }));
+  ring.rotation.x = -Math.PI / 2; ring.position.y = 0.004; scene.add(ring);
+}
+// ------------------------------------------------------------------ áudio
+let actx = null;
+const beep = (f = 660, d = 0.08, v = 0.15) => {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = f; g.gain.value = v; o.connect(g); g.connect(actx.destination);
+    o.start(); g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + d); o.stop(actx.currentTime + d);
+  } catch (e) {}
+};
+// ------------------------------------------------------------------ boneco de papelão
+const CARD = 0xc8a26b, CARD2 = 0xb38a55, EDGE = 0x3b2a18;
+function cardBox(w, h, d, color = CARD) {
+  const geo = new THREE.BoxGeometry(w, h, d);
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: 0.95 }));
+  m.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: EDGE })));
+  return m;
+}
+function limb(len, r, color) { // caixa que vai de (0,0,0) a (0,-len,0)
+  const b = cardBox(r * 2, len, r * 2, color); b.position.y = -len / 2;
+  const g = new THREE.Group(); g.add(b); g.userData.len = len; return g;
+}
+function textSprite(text, w = 0.5, color = '#f3eadb', bg = 'rgba(20,17,13,.85)') {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 128;
+  const x = c.getContext('2d'); x.fillStyle = bg; x.beginPath(); x.roundRect(4, 4, 504, 120, 24); x.fill();
+  x.fillStyle = color; x.font = '600 44px Archivo, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText(text, 256, 66, 480);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false }));
+  s.scale.set(w, w / 4, 1); s.renderOrder = 10; return s;
+}
+class Dummy {
+  constructor() {
+    const g = this.root = new THREE.Group();
+    this.body = new THREE.Group(); g.add(this.body);
+    // pernas
+    this.legs = [];
+    for (const sx of [1, -1]) {
+      const hip = new THREE.Group(); hip.position.set(0.1 * sx, 0.95, 0);
+      const up = limb(0.47, 0.065, CARD2); hip.add(up);
+      const knee = new THREE.Group(); knee.position.y = -0.47; up.add(knee);
+      const lo = limb(0.44, 0.055, CARD2); knee.add(lo);
+      const foot = cardBox(0.1, 0.06, 0.22, CARD2); foot.position.set(0, -0.44, 0.06); lo.add(foot);
+      this.body.add(hip); this.legs.push({ hip, knee, foot });
+    }
+    // tronco
+    this.torso = new THREE.Group(); this.torso.position.y = 0.97; this.body.add(this.torso);
+    const pelvis = cardBox(0.32, 0.16, 0.18, CARD2); pelvis.position.y = 0.02; this.torso.add(pelvis);
+    this.chest = new THREE.Group(); this.torso.add(this.chest);
+    const chestBox = cardBox(0.38, 0.5, 0.2); chestBox.position.y = 0.27; this.chest.add(chestBox);
+    this.chestBox = chestBox;
+    const neck = cardBox(0.08, 0.08, 0.08, CARD2); neck.position.y = 0.56; this.chest.add(neck);
+    this.head = new THREE.Group(); this.head.position.y = 0.66; this.chest.add(this.head);
+    const hb = cardBox(0.2, 0.24, 0.22); this.head.add(hb);
+    // rosto simples (olhos, nariz) pra mostrar a direção do olhar
+    const eyeM = new THREE.MeshBasicMaterial({ color: 0x2a1d10 });
+    for (const sx of [1, -1]) { const e = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.02, 0.01), eyeM); e.position.set(0.05 * sx, 0.03, 0.112); this.head.add(e); }
+    const nose = cardBox(0.03, 0.05, 0.03, CARD2); nose.position.set(0, -0.01, 0.12); this.head.add(nose);
+    this.mouth = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.012, 0.01), eyeM); this.mouth.position.set(0, -0.06, 0.112); this.head.add(this.mouth);
+    // braços (IK de 2 ossos). lado +1 = esquerdo DO BONECO (aparece à sua direita)
+    this.arms = [];
+    for (const sx of [1, -1]) {
+      const sh = new THREE.Group(); sh.position.set(0.22 * sx, 0.48, 0); this.chest.add(sh);
+      const up = limb(0.29, 0.045); sh.add(up);
+      const el = new THREE.Group(); el.position.y = -0.29; up.add(el);
+      const fo = limb(0.27, 0.04); el.add(fo);
+      const hand = cardBox(0.08, 0.09, 0.08, CARD2); hand.position.y = -0.31; fo.add(hand);
+      this.arms.push({ sx, sh, up, el, fo, hand, target: new THREE.Vector3(), fist: true, cur: new THREE.Vector3(0.25 * sx, 0.6, 0.15) });
+    }
+    this.label = null; this.bubble = null;
+    this.pose = {}; this.t = Math.random() * 10;
+    this.attack = null;
+  }
+  setLabel(t, color) { if (this.label) this.body.remove(this.label); this.label = t ? textSprite(t, 0.32, color || '#f3eadb') : null; if (this.label) { this.label.position.y = 2.0; this.body.add(this.label); } }
+  say(t) { if (this.bubble) this.body.remove(this.bubble); this.bubble = t ? textSprite('“' + t + '”', 0.7, '#14110d', 'rgba(243,234,219,.95)') : null; if (this.bubble) { this.bubble.position.set(0, 2.2, 0); this.body.add(this.bubble); } }
+  // alvo da mão em coordenadas do PEITO (chest)
+  solveArm(a, tgt) {
+    const S = a.sh.position.clone();
+    const d = tgt.clone().sub(S); let L = d.length();
+    const L1 = 0.29, L2 = 0.3; L = Math.min(L, L1 + L2 - 0.001);
+    d.setLength(L);
+    const dir = d.clone().normalize();
+    // cotovelo pra fora e pra baixo
+    const pole = new THREE.Vector3(0.6 * a.sx, -1, -0.2).normalize();
+    const side = pole.sub(dir.clone().multiplyScalar(pole.dot(dir))).normalize();
+    const cosA = (L1 * L1 + L * L - L2 * L2) / (2 * L1 * L);
+    const ang = Math.acos(THREE.MathUtils.clamp(cosA, -1, 1));
+    const E = S.clone().add(dir.clone().multiplyScalar(Math.cos(ang) * L1)).add(side.multiplyScalar(Math.sin(ang) * L1));
+    const H = S.clone().add(d);
+    const q1 = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), E.clone().sub(S).normalize());
+    a.up.quaternion.copy(q1);
+    const inv = q1.clone().invert();
+    const q2 = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), H.clone().sub(E).normalize().applyQuaternion(inv));
+    a.el.quaternion.copy(q2);
+    a.hand.scale.set(a.fist ? 1 : 0.45, a.fist ? 1 : 1.5, a.fist ? 1 : 1.25);
+  }
+  handWorld(i) { return this.arms[i].hand.getWorldPosition(new THREE.Vector3()); }
+  update(dt) {
+    this.t += dt;
+    const p = this.pose;
+    const sway = p.still ? 0 : Math.sin(this.t * 1.3) * 0.012;
+    this.body.rotation.y = THREE.MathUtils.lerp(this.body.rotation.y, (p.bodyYaw || 0), 0.15);
+    const ph = this.phys;
+    this.body.rotation.x = ph ? ph.tx : THREE.MathUtils.lerp(this.body.rotation.x, 0, 0.2);
+    this.body.rotation.z = ph ? ph.tz : THREE.MathUtils.lerp(this.body.rotation.z, 0, 0.2);
+    const gr = this.grab;
+    this.torso.rotation.y = THREE.MathUtils.lerp(this.torso.rotation.y, (p.torsoYaw || 0) + (this.twist || 0), 0.25);
+    this.knock = Math.max(0, (this.knock || 0) - dt * 1.8);
+    this.torso.rotation.x = THREE.MathUtils.lerp(this.torso.rotation.x, (p.lean || 0) + sway - this.knock, 0.3);
+    this.torso.position.y = THREE.MathUtils.lerp(this.torso.position.y, 0.97 - (p.crouch || 0) - (this.dip || 0), 0.25);
+    let hy = p.headYaw || 0;
+    if (p.glance) hy += Math.sin(this.t * 2.2) > 0.4 ? 0.9 * Math.sign(Math.sin(this.t * 0.7) || 1) : 0;
+    if (gr && gr.type === 'head') { hy = gr.yaw; }
+    this.head.rotation.y = THREE.MathUtils.lerp(this.head.rotation.y, hy, gr && gr.type === 'head' ? 0.5 : 0.15);
+    this.head.rotation.x = THREE.MathUtils.lerp(this.head.rotation.x, (gr && gr.type === 'head' ? gr.pitch : (p.headPitch || 0)) - (this.headKnock || 0), 0.3);
+    this.headKnock = Math.max(0, (this.headKnock || 0) - dt * 2.5);
+    this.head.rotation.z = THREE.MathUtils.lerp(this.head.rotation.z, p.headTilt || 0, 0.15);
+    this.chest.scale.y = THREE.MathUtils.lerp(this.chest.scale.y, p.contract ? 0.94 : 1, 0.1);
+    const feet = p.feetYaw || 0, wide = p.bladed ? 0.16 : 0;
+    this.legs.forEach((l, i) => {
+      if (gr && gr.type === 'leg' && gr.i === i && gr.dir) { l.hip.quaternion.slerp(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, -1, 0), gr.dir), 0.5); return; }
+      l.hip.rotation.y = THREE.MathUtils.lerp(l.hip.rotation.y, feet, 0.15);
+      l.hip.position.z = THREE.MathUtils.lerp(l.hip.position.z, i === 0 ? wide : -wide, 0.15);
+      l.hip.rotation.x = THREE.MathUtils.lerp(l.hip.rotation.x, p.bladed ? (i === 0 ? -0.15 : 0.15) : 0, 0.15);
+      l.hip.rotation.z = THREE.MathUtils.lerp(l.hip.rotation.z, 0, 0.15);
+    });
+    // braços
+    this.arms.forEach((a, i) => {
+      let tgt = armPreset(p.arms || 'relaxed', a.sx, this.t, p);
+      a.fist = tgt.fist;
+      a.cur.lerp(tgt.v, this.attack ? 1 : 0.18);
+      if (this.attack && this.attack.hand === i && this.attack.local) a.cur.copy(this.attack.local);
+      if (gr && gr.type === 'arm' && gr.i === i && gr.local) a.cur.copy(gr.local);
+      this.solveArm(a, a.cur);
+    });
+  }
+}
+// posições das mãos (coordenadas do peito: y=0 cintura, ~0.5 ombros, +z pra frente)
+function armPreset(name, sx, t, p) {
+  const V = (x, y, z) => new THREE.Vector3(x, y, z);
+  const f = Math.sin(t * 6) * 0.015;
+  switch (name) {
+    case 'guard': return { v: V(0.13 * sx, 0.58, 0.24 + (sx > 0 ? 0.05 : 0)), fist: true };
+    case 'crossed': return { v: V(-0.05 * sx, 0.32 + (sx > 0 ? 0.03 : 0), 0.16), fist: true };
+    case 'hips': return { v: V(0.2 * sx, 0.06, 0.02), fist: true };
+    case 'behind': return { v: V(0.06 * sx, 0.05, -0.2), fist: true };
+    case 'oneHidden': return sx < 0 ? { v: V(-0.1, 0.0, -0.2), fist: true } : { v: V(0.24, -0.05, 0.05), fist: false };
+    case 'fistsLow': return { v: V(0.24 * sx, 0.0 + f, 0.08), fist: true };
+    case 'palms': return { v: V(0.22 * sx, 0.18, 0.3), fist: false };
+    case 'palmsUp': return { v: V(0.2 * sx, 0.12, 0.38), fist: false };
+    case 'touchNeck': return sx < 0 ? { v: V(-0.06, 0.56 + f, 0.06), fist: false } : { v: V(0.24, -0.05, 0.05), fist: false };
+    case 'touchFace': return sx < 0 ? { v: V(-0.03, 0.66 + f, 0.12), fist: false } : { v: V(0.24, -0.05, 0.05), fist: false };
+    case 'steeple': return { v: V(0.03 * sx, 0.3, 0.26), fist: false };
+    case 'phone': return sx < 0 ? { v: V(-0.05, 0.36, 0.25), fist: true } : { v: V(0.24, -0.05, 0.05), fist: false };
+    case 'raised': return { v: V(0.3 * sx, 0.7, 0.2), fist: false };
+    default: return { v: V(0.24 * sx, -0.05 + f * (p.fidget ? 3 : 0), 0.05), fist: false };
+  }
+}
+// ------------------------------------------------------------------ painel (menu e perguntas)
+class Panel {
+  constructor(w = 0.9, h = 0.6) {
+    this.c = document.createElement('canvas'); this.c.width = 1024; this.c.height = Math.round(1024 * h / w);
+    this.x = this.c.getContext('2d'); this.tex = new THREE.CanvasTexture(this.c); this.tex.colorSpace = THREE.SRGBColorSpace;
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: this.tex, transparent: true }));
+    this.mesh.userData.panel = this; this.buttons = []; this.hover = -1;
+  }
+  draw(title, lines, buttons) {
+    const { x, c } = this; this.buttons = buttons || []; this.title = title; this.lines = lines;
+    x.clearRect(0, 0, c.width, c.height);
+    x.fillStyle = 'rgba(20,17,13,.94)'; x.beginPath(); x.roundRect(0, 0, c.width, c.height, 28); x.fill();
+    x.fillStyle = '#ff5a36'; x.fillRect(0, 0, 14, c.height);
+    x.fillStyle = '#f3eadb'; x.font = '700 46px Archivo, sans-serif'; x.textBaseline = 'top';
+    x.fillText(title, 44, 30, c.width - 80);
+    x.font = '400 30px Archivo, sans-serif'; x.fillStyle = '#d9cdb8';
+    let y = 98;
+    for (const l of lines || []) for (const w of wrap(x, l, c.width - 88)) { x.fillText(w, 44, y); y += 38; }
+    this.buttons.forEach((b, i) => {
+      x.fillStyle = i === this.hover ? '#ff7a5c' : (b.alt ? '#3a3129' : '#ff5a36');
+      x.beginPath(); x.roundRect(b.x, b.y, b.w, b.h, 16); x.fill();
+      x.fillStyle = '#fff'; x.font = '600 32px Archivo, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+      x.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + 2, b.w - 20); x.textAlign = 'left'; x.textBaseline = 'top';
+    });
+    this.tex.needsUpdate = true;
+  }
+  hitUV(uv) {
+    const px = uv.x * this.c.width, py = (1 - uv.y) * this.c.height;
+    return this.buttons.findIndex(b => px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h);
+  }
+  setHover(i) { if (i !== this.hover) { this.hover = i; this.draw(this.title, this.lines, this.buttons); } }
+}
+function wrap(x, text, w) {
+  const out = []; for (const para of String(text).split('\n')) { let line = '';
+    for (const word of para.split(' ')) { const t = line ? line + ' ' + word : word; if (x.measureText(t).width > w && line) { out.push(line); line = word; } else line = t; }
+    out.push(line); } return out;
+}
+function grid(labels, y0 = 330, cols = 2, h = 84, gap = 18, x0 = 44, width = 936) {
+  const w = (width - gap * (cols - 1)) / cols;
+  return labels.map((l, i) => ({ label: l[0], action: l[1], alt: l[2], x: x0 + (i % cols) * (w + gap), y: y0 + Math.floor(i / cols) * (h + gap), w, h }));
+}
+const panel = new Panel(0.95, 0.66);
+scene.add(panel.mesh);
+// ------------------------------------------------------------------ jogador: cabeça e luvas
+const head = new THREE.Vector3();
+const gloves = [0, 1].map(i => {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(0.045, 16, 12), new THREE.MeshStandardMaterial({ color: i ? 0xff5a36 : 0x3d8bff, emissive: i ? 0x401000 : 0x001040 }));
+  scene.add(m); return { m, pos: new THREE.Vector3(), prev: new THREE.Vector3(), vel: new THREE.Vector3(), speed: 0, src: null, active: false };
+});
+const controllers = [0, 1].map(i => {
+  const c = renderer.xr.getController(i); scene.add(c);
+  const grip = renderer.xr.getControllerGrip(i); scene.add(grip);
+  const hand = renderer.xr.getHand(i); scene.add(hand);
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1.5)]), new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 }));
+  c.add(line);
+  const o = { c, grip, hand, line, gamepad: null, side: i };
+  c.addEventListener('connected', e => { o.gamepad = e.data.gamepad; o.handedness = e.data.handedness; });
+  c.addEventListener('disconnected', () => { o.gamepad = null; });
+  c.addEventListener('selectstart', () => pointerClick(c, o));
+  c.addEventListener('selectend', () => releaseGrab(o));
+  return o;
+});
+const pulse = (k = 0.6, ms = 60) => { for (const o of controllers) try { o.gamepad?.hapticActuators?.[0]?.pulse(k, ms); } catch (e) {} };
+// desktop
+let deskGuard = false, deskOffset = new THREE.Vector3();
+const desktopGlove = [new THREE.Vector3(), new THREE.Vector3()];
+// ------------------------------------------------------------------ estado
+const dummy = new Dummy(); scene.add(dummy.root);
+const extras = [new Dummy(), new Dummy()]; extras.forEach(d => { d.root.visible = false; scene.add(d.root); });
+let frame = { pos: new THREE.Vector3(0, 0, 0), fwd: new THREE.Vector3(0, 0, -1), right: new THREE.Vector3(1, 0, 0), headY: 1.6 };
+let mode = 'menu', S = {};
+const store = { get() { try { return JSON.parse(localStorage.getItem('treinoReflexoGabz') || '{"hist":[]}'); } catch (e) { return { hist: [] }; } }, add(r) { try { const d = store.get(); d.hist.unshift(r); d.hist = d.hist.slice(0, 60); localStorage.setItem('treinoReflexoGabz', JSON.stringify(d)); } catch (e) {} } };
+
+function calibrate() {
+  const xc = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+  xc.getWorldPosition(head);
+  const dir = new THREE.Vector3(); xc.getWorldDirection(dir); dir.y = 0;
+  if (dir.lengthSq() < 1e-4) dir.set(0, 0, -1); dir.normalize();
+  frame = { pos: new THREE.Vector3(head.x, 0, head.z), fwd: dir, right: new THREE.Vector3().crossVectors(dir, new THREE.Vector3(0, 1, 0)).normalize(), headY: head.y };
+  const sc = THREE.MathUtils.clamp(head.y / 1.62, 0.85, 1.2);
+  [dummy, ...extras].forEach(d => d.root.scale.setScalar(sc));
+  placeDummy(dummy, 0.95, 0);
+  placePanel(mode === 'menu' || mode === 'read' ? 'center' : 'side');
+}
+function at(dist, lat, y = 0) { return frame.pos.clone().add(frame.fwd.clone().multiplyScalar(dist)).add(frame.right.clone().multiplyScalar(lat)).setY(y); }
+function placeDummy(d, dist, lat) { d.root.position.copy(at(dist, lat)); d.root.lookAt(frame.pos.x, 0, frame.pos.z); }
+function placePanel(where) {
+  const p = where === 'center' ? at(0.62, 0.0, frame.headY - 0.12) : where === 'low' ? at(0.8, 0, frame.headY - 0.48) : at(0.85, -0.75, frame.headY - 0.15);
+  panel.mesh.position.copy(p);
+  panel.mesh.lookAt(frame.pos.x, frame.headY, frame.pos.z);
+  if (where === 'low') panel.mesh.rotateX(-0.45);
+}
+// ------------------------------------------------------------------ menu
+function menu() {
+  mode = 'menu'; S = {}; resetScene();
+  dummy.pose = { arms: 'relaxed' }; placePanel('center');
+  const h = store.get().hist;
+  const last = h.slice(0, 3).map(r => `${r.date} • ${r.title}: ${r.summary}`);
+  panel.draw('Treino de reflexo e leitura', ['Fique de pé no centro da área livre (círculo laranja). Se o boneco estiver longe ou torto, use Recalibrar olhando pra frente.', ...(last.length ? ['Últimos: ' + last[0]] : [])], grid([
+    ['Alvos', 'targets'], ['Defesa', 'defense'], ['Sparring', 'spar'],
+    ['Ritmo: socos', 'beat'], ['Ritmo: esquiva', 'dodge'], ['Leitura', 'read'],
+    ['Ritmo: misto', 'mix'], ['Acupressão', 'points'], ['Histórico', 'history', true],
+    ['Órgãos vitais', 'vital'], ['Recalibrar', 'calib', true]
+  ], 270, 3, 74, 14));
+}
+function resetScene() {
+  dummy.phys = null; dummy.grab = null; setOrgans(false); infoPanel.mesh.visible = false; showAcuMarkers(false);
+  dummy.attack = null; dummy.twist = 0; dummy.dip = 0; dummy.setLabel(null); dummy.say(null); dummy.root.visible = true;
+  extras.forEach(d => { d.root.visible = false; d.setLabel(null); d.say(null); });
+  clearMarkers(); if (door) door.visible = false;
+}
+function act(a) {
+  beep(880, 0.04, 0.08);
+  if (a === 'menu') return menu();
+  if (a === 'calib') { calibrate(); msg('Recalibrado'); return; }
+  if (a === 'history') return history();
+  if (a === 'targets') return targetsMenu();
+  if (a.startsWith('tg:')) return startTargets(+a.slice(3));
+  if (a === 'defense') return defenseMenu();
+  if (a.startsWith('df:')) return startDefense(+a.slice(3));
+  if (a === 'read') return startRead();
+  if (a.startsWith('ans:')) return answerRead(+a.slice(4));
+  if (a === 'next') return nextRead();
+  if (a === 'points') return startPoints();
+  if (a === 'skip') return showPoint();
+  if (a === 'spar') return levelMenu('Sparring', ['O boneco se mexe, ataca de verdade e deixa brechas. Defenda e bata nele: soco limpo (quando a guarda dele está aberta ou no corpo) vale mais; soco na luva dele é bloqueado.', 'Round de 90 segundos. Nível 1 = calmo, 10 = muito rápido, com fintas.'], 'sp:');
+  if (a === 'beat') return levelMenu('Ritmo: socos', ['Alvos vêm na sua direção, tipo Guitar Hero. Azul = mão esquerda, laranja = direita.', 'Reto = JAB/DIRETO (soco reto). Inclinado pra baixo = UPPER (de baixo pra cima). Virado de lado = CRUZADO (gancho, por fora). Escolha a velocidade:'], 'bt:');
+  if (a === 'dodge') return levelMenu('Ritmo: esquiva', ['Bolas e barras vêm na sua cabeça. Bola reta ou vindo de baixo (upper): tire a cabeça pro lado (pêndulo). Barra larga (cruzado): ABAIXE.', 'Escolha a velocidade:'], 'dg:');
+  if (a === 'vital') return startVital();
+  if (a === 'vorg') { S.organs = !S.organs; setOrgans(S.organs); return vitalHud(); }
+  if (a === 'vacu') { S.acu = !S.acu; showAcuMarkers(S.acu); return vitalHud(); }
+  if (a === 'vzero') { S.acc = 0; S.log = []; S.hits = 0; drawInfo(); return vitalHud(); }
+  if (a === 'mix') return levelMenu('Ritmo: misto', ['Alvos pra bater e golpes pra desviar ao mesmo tempo. Bata nos alvos (azul = esquerda, laranja = direita) e saia das bolas e barras (DESVIE / UPPER / ABAIXE).', 'Escolha a velocidade:'], 'mx:');
+  if (a.startsWith('mx:')) return startMix(+a.slice(3));
+  if (a.startsWith('sp:')) return startSpar(+a.slice(3));
+  if (a.startsWith('bt:')) return startBeat(+a.slice(3));
+  if (a.startsWith('dg:')) return startDodgeR(+a.slice(3));
+  if (a === 'pnext') return nextPoint();
+}
+function history() {
+  const h = store.get().hist.slice(0, 7);
+  panel.draw('Histórico', h.length ? h.map(r => `${r.date} • ${r.title}: ${r.summary}`) : ['Ainda não tem treino salvo. Os resultados aparecem aqui depois de cada rodada.'], grid([['Voltar', 'menu', true]], 520, 1));
+}
+// ------------------------------------------------------------------ alvos no boneco
+const ZONES = {
+  queixo: { p: [0, 0.6, 0.11], part: 'head', name: 'queixo' },
+  nariz: { p: [0, 0.68, 0.13], part: 'head', name: 'nariz' },
+  plexo: { p: [0, 0.34, 0.11], part: 'chest', name: 'plexo solar' },
+  figado: { p: [-0.15, 0.2, 0.1], part: 'chest', name: 'fígado' },
+  costelaE: { p: [0.17, 0.24, 0.08], part: 'chest', name: 'costela' },
+  coxa: { p: [0.1, -0.25, 0.08], part: 'torso', name: 'coxa' }
+};
+// posições em coordenadas do tronco (torso). head/chest relativos ao chest
+function zoneWorld(d, key) {
+  const z = ZONES[key]; const v = new THREE.Vector3(...z.p);
+  if (z.part === 'head') { v.y -= 0.66; return d.head.localToWorld(v); }
+  if (z.part === 'chest') return d.chest.localToWorld(v);
+  return d.torso.localToWorld(v);
+}
+let markers = [];
+function marker(pos, color, r = 0.06) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 14), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.85, depthTest: false }));
+  m.renderOrder = 5; m.position.copy(pos); scene.add(m); markers.push(m); return m;
+}
+function clearMarkers() { markers.forEach(m => scene.remove(m)); markers = []; }
+
+function targetsMenu() {
+  mode = 'menu'; placePanel('center');
+  panel.draw('Reflexo: alvos', ['Um alvo acende no boneco e você soca o mais rápido possível. O tempo de reação aparece em milissegundos.', 'Nível 2: azul = mão esquerda, laranja = mão direita. Nível 3: alvo VERMELHO não pode ser tocado (treina não cair em finta).'], grid([
+    ['Nível 1: só reagir', 'tg:1'], ['Nível 2: mão certa', 'tg:2'], ['Nível 3: com "não bata"', 'tg:3'], ['Voltar', 'menu', true]], 330));
+}
+function startTargets(level) {
+  mode = 'targets'; resetScene(); placePanel('side');
+  dummy.pose = { arms: 'guard', still: false };
+  S = { level, n: 0, total: 20, times: [], wrong: 0, nogoOk: 0, nogoHit: 0, wait: 1.2, cur: null };
+  showTargetsHud();
+}
+function showTargetsHud(extra) {
+  const avg = S.times.length ? Math.round(S.times.reduce((a, b) => a + b, 0) / S.times.length) : '–';
+  const best = S.times.length ? Math.min(...S.times) : '–';
+  panel.draw('Reflexo: alvos', [`Alvo ${Math.min(S.n, S.total)} de ${S.total}`, `Média: ${avg} ms   Melhor: ${best} ms`, `Erros: ${S.wrong}${S.level === 3 ? `   Segurou o vermelho: ${S.nogoOk}` : ''}`, extra || 'Mantenha a guarda alta entre os alvos.'], grid([['Parar', 'menu', true]], 400, 1));
+}
+function updateTargets(dt) {
+  if (S.done) return;
+  if (!S.cur) {
+    S.wait -= dt;
+    if (S.wait <= 0) {
+      if (S.n >= S.total) return finishTargets();
+      S.n++;
+      const keys = Object.keys(ZONES);
+      const key = keys[Math.floor(Math.random() * keys.length)];
+      const nogo = S.level === 3 && Math.random() < 0.25;
+      const hand = S.level >= 2 ? (Math.random() < 0.5 ? 0 : 1) : -1;
+      const color = nogo ? 0xff1a1a : hand === 0 ? 0x3d8bff : hand === 1 ? 0xff8a2a : 0x7dff6a;
+      S.cur = { key, nogo, hand, t0: performance.now(), m: marker(zoneWorld(dummy, key), color, 0.065) };
+      beep(nogo ? 300 : 700, 0.05, 0.06);
+    }
+    return;
+  }
+  const c = S.cur; const pos = zoneWorld(dummy, c.key); c.m.position.copy(pos);
+  const el = performance.now() - c.t0;
+  for (let i = 0; i < 2; i++) {
+    const g = gloves[i]; if (!g.active) continue;
+    if (g.pos.distanceTo(pos) < 0.11 && (g.speed > 0.8 || !renderer.xr.isPresenting)) {
+      if (c.nogo) { S.nogoHit++; S.wrong++; flash(0xff0000); pulse(1, 120); beep(180, 0.2); endTarget('Era vermelho! Não podia bater.'); return; }
+      if (c.hand >= 0 && c.hand !== i) { S.wrong++; beep(220, 0.12); pulse(0.8, 80); endTarget('Mão errada.'); return; }
+      S.times.push(Math.round(el)); pulse(0.7, 50); beep(1000, 0.05);
+      endTarget(`${Math.round(el)} ms`); return;
+    }
+  }
+  const limit = c.nogo ? 1100 : 2000;
+  if (el > limit) { if (c.nogo) { S.nogoOk++; endTarget('Boa, segurou!'); } else { S.wrong++; endTarget('Demorou demais.'); } }
+}
+function endTarget(t) { scene.remove(S.cur.m); markers = markers.filter(x => x !== S.cur.m); S.cur = null; S.wait = 0.6 + Math.random() * 1.6; showTargetsHud(t); }
+function finishTargets() {
+  S.done = true;
+  const avg = S.times.length ? Math.round(S.times.reduce((a, b) => a + b, 0) / S.times.length) : 0;
+  const best = S.times.length ? Math.min(...S.times) : 0;
+  const summary = `média ${avg} ms, melhor ${best} ms, ${S.wrong} erros`;
+  store.add({ date: new Date().toLocaleDateString('pt-BR'), title: 'Alvos N' + S.level, summary });
+  placePanel('center');
+  panel.draw('Rodada terminada', [`Média: ${avg} ms`, `Melhor: ${best} ms`, `Erros: ${S.wrong}`, avg && avg < 450 ? 'Reação muito boa. Tente o nível seguinte.' : 'Abaixo de 500 ms já é ótimo. Repita mais 2 rodadas e veja a média cair.'], grid([['De novo', 'tg:' + S.level], ['Menu', 'menu', true]], 430));
+}
+// ------------------------------------------------------------------ defesa e esquiva
+const ATTACKS = [
+  { id: 'jab', name: 'Jab', hand: 0, dur: 0.26, tell: 'ombro da frente sobe e ele dá um passinho', path: 'straight', aim: 'head', defend: 'Bloqueie com a mão na frente do rosto ou tire a cabeça pro lado.' },
+  { id: 'cross', name: 'Direto', hand: 1, dur: 0.32, tell: 'o ombro de trás gira pra trás antes de soltar', path: 'straight', aim: 'head', defend: 'Bloqueie ou esquive pro lado de fora do braço dele.' },
+  { id: 'hook', name: 'Gancho', hand: 0, dur: 0.38, tell: 'o cotovelo da frente abre pro lado', path: 'hook', aim: 'head', defend: 'Cubra a lateral da cabeça com o antebraço ou abaixe.' },
+  { id: 'upper', name: 'Uppercut', hand: 1, dur: 0.34, tell: 'ele abaixa e a mão de trás desce', path: 'upper', aim: 'head', defend: 'Feche a guarda no queixo ou dê um passo pra trás.' },
+  { id: 'body', name: 'Soco no corpo', hand: 1, dur: 0.33, tell: 'ele abaixa o nível e inclina pra frente', path: 'straight', aim: 'body', defend: 'Desça o cotovelo/antebraço pra cobrir o corpo ou recue.' }
+];
+const LEVELS = [null, { name: 'Fácil', tell: 0.65, feint: 0, gap: [1.6, 2.6], speed: 1 }, { name: 'Médio', tell: 0.38, feint: 0.15, gap: [1.0, 2.0], speed: 1.1 }, { name: 'Difícil', tell: 0.2, feint: 0.25, gap: [0.7, 1.5], speed: 1.25 }, { name: 'Insano', tell: 0.08, feint: 0.3, gap: [0.4, 1.0], speed: 1.4 }];
+function defenseMenu() {
+  mode = 'menu'; placePanel('center');
+  panel.draw('Defesa e esquiva', ['O boneco mostra um sinal ("tell") e ataca: jab, direto, gancho, uppercut ou soco no corpo. Bloqueie com as luvas ou tire a cabeça da linha. Depois de defender, um alvo acende: contra-ataque rápido.', 'Nos níveis altos ele faz fintas: não caia. Deixe 1,5 m livre ao seu redor.'], grid([
+    ['Fácil', 'df:1'], ['Médio', 'df:2'], ['Difícil', 'df:3'], ['Insano', 'df:4'], ['Voltar', 'menu', true]], 330));
+}
+function startDefense(level) {
+  mode = 'defense'; resetScene(); placePanel('side');
+  dummy.pose = { arms: 'guard', bladed: true };
+  S = { level, L: LEVELS[level], n: 0, total: 20, block: 0, dodge: 0, hit: 0, feint: 0, feintFail: 0, counter: 0, counterTry: 0, state: 'wait', timer: 2, info: '' };
+  defenseHud('Prepare a guarda.');
+}
+function defenseHud(t) {
+  if (S.spar) return sparHud(t);
+  panel.draw(`Defesa • ${S.L.name}`, [`Ataque ${S.n} de ${S.total}`, `Bloqueios: ${S.block}   Esquivas: ${S.dodge}   Levou: ${S.hit}`, `Contra-ataques: ${S.counter}/${S.counterTry}${S.L.feint ? `   Fintas lidas: ${S.feint - S.feintFail}/${S.feint}` : ''}`, t || ''], grid([['Parar', 'menu', true]], 430, 1));
+}
+const bez = (a, b, c, t) => a.clone().multiplyScalar((1 - t) ** 2).add(b.clone().multiplyScalar(2 * (1 - t) * t)).add(c.clone().multiplyScalar(t * t));
+function forearmDist(p, g) { // distância de p até o "antebraço" estimado (luva -> cotovelo)
+  const elbow = g.pos.clone().lerp(new THREE.Vector3(head.x, head.y - 0.45, head.z), 0.45);
+  const seg = elbow.clone().sub(g.pos); const t = THREE.MathUtils.clamp(p.clone().sub(g.pos).dot(seg) / seg.lengthSq(), 0, 1);
+  return g.pos.clone().add(seg.multiplyScalar(t)).distanceTo(p);
+}
+function updateDefense(dt) {
+  if (S.done) return;
+  S.timer -= dt;
+  const d = dummy;
+  if (S.state === 'wait') {
+    d.twist = 0; d.dip = 0;
+    if (S.timer <= 0) {
+      if (S.n >= S.total) return finishDefense();
+      S.n++;
+      const a = ATTACKS[Math.floor(Math.random() * ATTACKS.length)];
+      const feint = Math.random() < S.L.feint;
+      S.atk = a; S.isFeint = feint; S.state = 'tell'; S.timer = S.L.tell; S.headAtTell = head.clone();
+      S.glovesAtTell = gloves.map(g => g.pos.clone());
+    }
+  } else if (S.state === 'tell') {
+    const k = 1 - Math.max(0, S.timer) / Math.max(0.01, S.L.tell);
+    const a = S.atk;
+    if (a.id === 'cross') d.twist = -0.25 * k; else if (a.id === 'jab') d.twist = 0.1 * k;
+    if (a.id === 'upper' || a.id === 'body') d.dip = 0.08 * k;
+    if (a.id === 'hook') d.arms[0].cur.x += 0.004;
+    if (S.timer <= 0) {
+      if (S.isFeint) {
+        S.feint++;
+        const moved = head.distanceTo(S.headAtTell) > 0.14 || gloves.some((g, i) => g.active && g.pos.distanceTo(S.glovesAtTell[i]) > 0.22);
+        if (moved) { S.feintFail++; defenseHud('Finta! Você reagiu cedo demais.'); beep(260, 0.1); }
+        else defenseHud('Finta! Boa, não caiu.');
+        S.state = 'wait'; S.timer = rand(...S.L.gap); return;
+      }
+      // trava o alvo na sua posição agora
+      const tgtW = head.clone(); if (S.atk.aim === 'body') tgtW.y -= 0.42;
+      tgtW.add(frame.fwd.clone().multiplyScalar(0.04));
+      const start = d.handWorld(a.hand);
+      const side = frame.right.clone().multiplyScalar(a.hand === 0 ? -0.5 : 0.5);
+      const ctrl = a.path === 'hook' ? start.clone().lerp(tgtW, 0.5).add(side).add(new THREE.Vector3(0, 0.05, 0))
+        : a.path === 'upper' ? start.clone().lerp(tgtW, 0.5).add(new THREE.Vector3(0, -0.35, 0)) : start.clone().lerp(tgtW, 0.5);
+      S.strike = { start, ctrl, end: tgtW.clone().add(tgtW.clone().sub(start).setLength(0.06)), t: 0, dur: a.dur / S.L.speed, blocked: false };
+      d.attack = { hand: a.hand, local: null };
+      S.state = 'strike'; beep(140, 0.06, 0.1);
+    }
+  } else if (S.state === 'strike') {
+    const st = S.strike; st.t += dt / st.dur; const tt = Math.min(1, st.t);
+    const w = bez(st.start, st.ctrl, st.end, tt * tt * (3 - 2 * tt));
+    d.attack.local = d.chest.worldToLocal(w.clone());
+    if (S.atk.id === 'cross' || S.atk.id === 'upper' || S.atk.id === 'body') d.twist = 0.2;
+    if (S.atk.id === 'hook') d.twist = -0.25;
+    for (const g of gloves) if (g.active && (g.pos.distanceTo(w) < 0.12 || forearmDist(w, g) < 0.08)) { st.blocked = true; break; }
+    if (st.blocked) { S.block++; pulse(0.9, 90); beep(520, 0.06); return afterDefense('Bloqueou! Contra-ataque!'); }
+    if (tt >= 1) {
+      const tgtNow = head.clone(); if (S.atk.aim === 'body') tgtNow.y -= 0.42;
+      if (w.distanceTo(tgtNow) < (S.atk.aim === 'body' ? 0.2 : 0.16)) {
+        S.hit++; flash(0xff2200); pulse(1, 200); beep(110, 0.25, 0.2);
+        S.state = 'recover'; S.timer = 0.5; defenseHud(`Levou o ${S.atk.name}. Sinal: ${S.atk.tell}. ${S.atk.defend}`);
+      } else { S.dodge++; beep(760, 0.05); afterDefense('Esquivou! Contra-ataque!'); }
+    }
+  } else if (S.state === 'open') {
+    if (S.timer <= 0) { d.pose.arms = 'guard'; S.state = 'wait'; S.timer = rand(...S.L.gap); }
+  } else if (S.state === 'recover') {
+    if (S.timer <= 0) { d.attack = null; S.state = 'wait'; S.timer = rand(...S.L.gap); }
+  } else if (S.state === 'counter') {
+    const pos = zoneWorld(d, S.cKey); S.cm.position.copy(pos);
+    for (const g of gloves) if (g.active && g.pos.distanceTo(pos) < 0.12 && (g.speed > 0.8 || !renderer.xr.isPresenting)) {
+      S.counter++; pulse(0.6, 40); beep(1100, 0.05); endCounter('Contra-ataque certo!'); return;
+    }
+    if (S.timer <= 0) endCounter('Contra-ataque lento. Responda logo depois de defender.');
+  }
+}
+function afterDefense(t) {
+  if (S.spar) { dummy.attack = null; S.state = 'open'; S.timer = Math.max(0.5, 1.1 - S.level * 0.05); dummy.pose.arms = 'fistsLow'; S.defended++; sparHud(t.replace('Contra-ataque!', 'Guarda dele aberta: bata!')); return; }
+  dummy.attack = null; S.state = 'counter'; S.timer = 0.9; S.counterTry++;
+  const keys = ['queixo', 'plexo', 'figado', 'costelaE'];
+  S.cKey = keys[Math.floor(Math.random() * keys.length)];
+  S.cm = marker(zoneWorld(dummy, S.cKey), 0xffe14a, 0.06);
+  defenseHud(t);
+}
+function endCounter(t) { scene.remove(S.cm); markers = markers.filter(x => x !== S.cm); S.state = 'wait'; S.timer = rand(...S.L.gap); defenseHud(t); }
+function finishDefense() {
+  S.done = true; dummy.attack = null;
+  const ok = S.block + S.dodge, tot = ok + S.hit;
+  const summary = `${ok}/${tot} defendidos, ${S.counter} contras${S.feint ? `, fintas ${S.feint - S.feintFail}/${S.feint}` : ''}`;
+  store.add({ date: new Date().toLocaleDateString('pt-BR'), title: 'Defesa ' + S.L.name, summary });
+  placePanel('center');
+  panel.draw('Rodada terminada', [`Defendeu ${ok} de ${tot} (${S.block} bloqueios, ${S.dodge} esquivas).`, `Contra-ataques: ${S.counter} de ${S.counterTry}.`, S.feint ? `Fintas: leu ${S.feint - S.feintFail} de ${S.feint}.` : '', ok / Math.max(1, tot) >= 0.85 ? 'Excelente. Suba o nível.' : 'Preste atenção no sinal (tell) antes de cada golpe: ele sempre vem antes.'], grid([['De novo', 'df:' + S.level], ['Menu', 'menu', true]], 440));
+}
+const rand = (a, b) => a + Math.random() * (b - a);
+// flash vermelho (dano)
+const flashMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ color: 0xff0000, transparent: true, opacity: 0, depthTest: false }));
+flashMesh.position.z = -0.2; flashMesh.renderOrder = 20; camera.add(flashMesh);
+function flash(c) { flashMesh.material.color.setHex(c); flashMesh.material.opacity = 0.45; }
+// ------------------------------------------------------------------ leitura de pessoas e situações
+let door = null;
+function makeDoor() {
+  const g = new THREE.Group();
+  const m = new THREE.MeshStandardMaterial({ color: 0x6b4a2b });
+  const a = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.1, 0.1), m); a.position.set(-0.5, 1.05, 0);
+  const b = a.clone(); b.position.x = 0.5;
+  const c = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.1, 0.1), m); c.position.y = 2.1;
+  g.add(a, b, c); const s = textSprite('SAÍDA', 0.4, '#7dff6a'); s.position.y = 2.35; g.add(s);
+  scene.add(g); return g;
+}
+const READ = [
+  { title: 'Os pés contam', setup: [{ pose: { arms: 'relaxed', feetYaw: 1.0, torsoYaw: -0.15 }, say: 'Aham, tô ouvindo...' }], door: 1.3,
+    q: 'Ele fala com você de frente, mas olhe os pés dele. O que isso sugere?', opts: ['Quer sair da conversa', 'Está muito interessado', 'Vai te atacar'], ok: 0,
+    exp: 'Os pés costumam apontar pra onde a pessoa quer ir. Tronco pra você e pés pra saída = educação por cima, vontade de ir embora por baixo. Os pés são um dos canais mais honestos porque quase ninguém controla.' },
+  { title: 'Sinais antes do ataque', setup: [{ pose: { arms: 'fistsLow', bladed: true, lean: 0.12, headPitch: 0.15, contract: true } }],
+    q: 'Qual o conjunto de sinais mais preocupante aqui?', opts: ['Corpo de lado, punhos fechados, peso pra frente, queixo baixo', 'Ele está calado', 'Ele está de calça escura'], ok: 0,
+    exp: 'Corpo virado de lado (postura de luta), punhos fechando, peso indo pra frente e o queixo protegido formam um grupo de sinais de quem se prepara pra atacar. Quem "se encolhe" antes de agir está carregando a mola. Crie distância e prepare a guarda.' },
+  { title: 'Mãos fora de vista', setup: [{ pose: { arms: 'behind', glance: true }, approach: true }],
+    q: 'Ele vem na sua direção com as mãos escondidas e olhando em volta. O que fazer primeiro?', opts: ['Manter distância e ver as mãos dele', 'Virar de costas pra mostrar que não tem medo', 'Chegar perto pra cumprimentar'], ok: 0,
+    exp: 'Mãos são o que pode te machucar. Mãos escondidas não provam nada, mas olhar em volta (checar testemunhas ou saídas) junto com aproximação forma um grupo de risco. Distância e atenção nas mãos vêm antes de tudo.' },
+  { title: 'Palmas abertas', setup: [{ pose: { arms: 'palms', headTilt: 0.12 }, say: 'Calma, eu só quero conversar.' }],
+    q: 'Mãos visíveis, palmas abertas, ombros soltos e cabeça inclinada. A leitura mais provável é:', opts: ['Postura aberta, tentando acalmar', 'Ameaça imediata', 'Está escondendo uma arma'], ok: 0,
+    exp: 'Palmas à mostra são um sinal antigo de "não tenho nada a esconder" e a cabeça inclinada mostra atenção. Ainda assim, um sinal sozinho não prova sinceridade: confira se o resto do corpo combina.' },
+  { title: 'Braços cruzados', setup: [{ pose: { arms: 'crossed', lean: -0.08, headPitch: 0.1 }, say: 'Tá bom.' }],
+    q: 'Braços cruzados, corpo inclinado pra trás e cabeça baixa. O que conferir antes de concluir que ele está fechado?', opts: ['Se isso é diferente do normal dele (linha de base)', 'Nada, braço cruzado sempre é raiva', 'A cor da roupa'], ok: 0,
+    exp: 'Braço cruzado pode ser barreira, frio ou só conforto. O que dá significado é a linha de base: se ele sempre fica assim, não diz nada; se cruzou só quando um assunto apareceu, diz muito.' },
+  { title: 'Autoconforto', setup: [{ pose: { arms: 'touchNeck', headPitch: 0.15, feetYaw: 0 } }],
+    q: 'Ele toca o pescoço várias vezes enquanto responde uma pergunta. Isso indica mais provavelmente:', opts: ['Desconforto ou ansiedade com o assunto', 'Que ele está mentindo, com certeza', 'Que ele está com calor'], ok: 0,
+    exp: 'Tocar pescoço, rosto ou esfregar as mãos são gestos de autoconforto: o corpo tentando se acalmar. Mostram desconforto, não mentira. Ninguém consegue detectar mentira com certeza pelo corpo.' },
+  { title: 'Mãos na cintura', setup: [{ pose: { arms: 'hips', bladed: false, headPitch: -0.08 } }],
+    q: 'Mãos na cintura, cotovelos abertos e queixo erguido costumam mostrar:', opts: ['Prontidão e vontade de ocupar espaço', 'Medo e submissão', 'Cansaço'], ok: 0,
+    exp: 'Mãos na cintura deixam a pessoa "maior" e são comuns em quem quer se impor ou está pronta pra agir. Leia junto com o contexto: numa discussão, é escalada; numa conversa leve, pode ser só pose.' },
+  { title: 'Campanário', setup: [{ pose: { arms: 'steeple', headPitch: -0.05, still: true } }],
+    q: 'Dedos se tocando na frente do peito, tipo campanário, com o corpo parado. A leitura comum é:', opts: ['Confiança e sensação de controle', 'Pânico', 'Vontade de ir embora'], ok: 0,
+    exp: 'O "campanário" aparece muito em quem se sente seguro ou no comando (chefes, advogados, negociadores). Se aparece logo depois de você falar algo, ele pode estar avaliando.' },
+  { title: 'Quem merece atenção?', multi: [{ pose: { arms: 'relaxed', headYaw: 0.6 }, label: 'A', say: 'kkk sério?' }, { pose: { arms: 'fistsLow', bladed: true, lean: 0.1, still: true }, label: 'B' }, { pose: { arms: 'phone', headPitch: 0.4 }, label: 'C' }],
+    q: 'Você entra num lugar com três pessoas. Em quem você presta atenção primeiro?', opts: ['A', 'B', 'C'], ok: 1,
+    exp: 'B está parado, de lado, com punhos fechados e o peso pra frente, encarando você: é quem mais foge do "normal" do ambiente. Na leitura de ambiente, procure primeiro quem está diferente de todo mundo.' },
+  { title: 'Dois vindo', multi: [{ pose: { arms: 'fistsLow', bladed: true }, label: 'A', lat: -1.0, dist: 1.6 }, { pose: { arms: 'fistsLow', bladed: true }, label: 'B', lat: 1.0, dist: 1.6 }],
+    q: 'Dois agressores se aproximam pelos dois lados. Qual posição é a pior pra você?', opts: ['Ficar entre os dois', 'Se mover pra um lado, deixando um atrás do outro', 'Buscar a saída'], ok: 0,
+    exp: 'Entre dois, você não consegue ver nem defender os dois. O certo é se mover pra lateral de modo que um fique atrás do outro (um bloqueia o outro) e, se puder, sair. Sair sempre é a melhor defesa.' },
+  { title: 'Mudou o padrão', multi: [{ pose: { arms: 'relaxed', headYaw: 0.3 }, label: 'A', say: 'e aí, de boa?' }, { pose: { arms: 'relaxed', headYaw: -0.3 }, label: 'B', say: 'kkk' }, { pose: { arms: 'oneHidden', still: true, headYaw: 0, contract: true }, label: 'C' }],
+    q: 'A e B conversam soltos. C ficou parado, rígido e com uma mão escondida. O que isso mostra?', opts: ['C quebrou o padrão do grupo', 'Todos estão tranquilos', 'A é o mais perigoso'], ok: 0,
+    exp: 'Quando alguém "congela" e destoa de um grupo relaxado, algo mudou por dentro: medo, raiva ou preparação. Não é prova de nada, mas é o sinal pra você observar melhor e manter distância.' },
+  { title: 'Palavra x corpo', setup: [{ pose: { arms: 'crossed', feetYaw: 0.9, headPitch: 0.2, contract: true }, say: 'Tá tudo bem, sério.' }], door: 1.3,
+    q: 'Ele diz que está tudo bem, mas braços travados, pés pra saída e cabeça baixa. O que fazer?', opts: ['Notar a incoerência e perguntar com calma', 'Acreditar só nas palavras', 'Acusar ele de mentir'], ok: 0,
+    exp: 'Quando fala e corpo não combinam, o corpo costuma estar mais perto da verdade, mas isso só diz que tem algo ali. A melhor jogada é perguntar com calma e dar espaço, não acusar.' },
+  { title: 'Olhar de alvo', setup: [{ pose: { arms: 'relaxed', glance: true, headPitch: 0.2 }, approach: true }],
+    q: 'Um estranho se aproxima olhando alternadamente pra você, pras suas mãos e pros lados. Isso pode indicar:', opts: ['Que ele está avaliando você e checando testemunhas', 'Que ele quer pedir informação, sempre', 'Nada, olhar não diz nada'], ok: 0,
+    exp: 'Olhar repetido pra suas mãos/bolsos e pros lados (quem está vendo, por onde fugir) é um padrão clássico antes de um assalto. Aumente a distância, vá pra um lugar movimentado e mantenha as mãos livres.' },
+  { title: 'Interesse', setup: [{ pose: { arms: 'palms', lean: 0.12, headTilt: 0.15 }, say: 'Sério? E depois?' }],
+    q: 'Tronco inclinado pra você, cabeça inclinada e mãos abertas enquanto você fala. Ele está:', opts: ['Interessado e atento', 'Entediado', 'Querendo ir embora'], ok: 0,
+    exp: 'Inclinar o corpo na direção de quem fala e inclinar a cabeça são sinais clássicos de interesse. Compare com o "pés pra saída" do outro exemplo: o corpo inteiro vem pra você.' }
+];
+function startRead() {
+  mode = 'read'; resetScene();
+  S = { order: shuffle([...READ.keys()]).slice(0, 8), i: -1, right: 0 };
+  door = door || makeDoor(); nextRead();
+}
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+function nextRead() {
+  S.i++; resetScene(); placePanel('low');
+  if (S.i >= S.order.length) return finishRead();
+  const sc = READ[S.order[S.i]]; S.sc = sc; S.answered = false;
+  const list = sc.multi || sc.setup;
+  [dummy, ...extras].forEach(d => d.root.visible = false);
+  list.forEach((s, k) => {
+    const d = k === 0 ? dummy : extras[k - 1];
+    d.root.visible = true; d.pose = { ...s.pose };
+    const n = list.length; const lat = s.lat !== undefined ? s.lat : (n === 1 ? 0 : (k - (n - 1) / 2) * 0.95);
+    placeDummy(d, s.dist || (n > 1 ? 2.3 : 1.6), lat);
+    d.setLabel(s.label || null); d.say(s.say || null);
+    d.approach = s.approach ? 0.6 : 0;
+  });
+  if (sc.door) { door.visible = true; door.position.copy(at(2.2, sc.door)); door.lookAt(frame.pos.x, 0, frame.pos.z); } else door.visible = false;
+  const opts = shuffle(sc.opts.map((o, j) => [o, j]));
+  S.optMap = opts.map(o => o[1]);
+  panel.draw(`${S.i + 1}/${S.order.length} • ${sc.title}`, [sc.q], opts.map((o, j) => ({ label: o[0], action: 'ans:' + j, x: 44, y: 230 + j * 100, w: 936, h: 84 })).concat([{ label: 'Menu', action: 'menu', alt: true, x: 760, y: 530, w: 220, h: 70 }]));
+}
+function answerRead(j) {
+  if (S.answered) return; S.answered = true;
+  const real = S.optMap[j]; const ok = real === S.sc.ok;
+  if (ok) { S.right++; beep(990, 0.08); } else beep(200, 0.15);
+  panel.draw(ok ? 'Isso!' : 'Não exatamente', [(ok ? '' : 'Resposta: ' + S.sc.opts[S.sc.ok] + '. ') + S.sc.exp, 'Lembre: um sinal sozinho não prova nada. Procure grupos de sinais e mudanças do normal da pessoa.'], grid([['Próxima', 'next'], ['Menu', 'menu', true]], 500));
+}
+function finishRead() {
+  resetScene(); dummy.root.visible = true; dummy.pose = { arms: 'relaxed' }; placeDummy(dummy, 0.95, 0); placePanel('center');
+  store.add({ date: new Date().toLocaleDateString('pt-BR'), title: 'Leitura', summary: `${S.right}/${S.order.length} certas` });
+  panel.draw('Leitura terminada', [`Você acertou ${S.right} de ${S.order.length}.`, 'Cada rodada sorteia situações diferentes. Na vida real, treine a linha de base: observe como cada pessoa age quando está tranquila, pra perceber quando muda.'], grid([['Outra rodada', 'read'], ['Menu', 'menu', true]], 400));
+}
+// ------------------------------------------------------------------ pontos de acupressão (autocuidado)
+const POINTS = [
+  { id: 'PC6', name: 'PC6 Nei Guan ("Portão interno")', where: 'Parte de dentro do antebraço, 3 dedos acima da dobra do punho, entre os dois tendões.', use: 'Náusea, azia, ansiedade, dor de cabeça, tontura.', arm: 0, along: 0.07 },
+  { id: 'HT7', name: 'HT7 Shen Men ("Portão do espírito")', where: 'Na dobra do punho, do lado do dedo mínimo, na depressão ao lado do tendão.', use: 'Insônia, nervosismo, ansiedade, esquecimento.', arm: 1, along: 0.0, sideOff: -0.02 },
+  { id: 'LI4', name: 'LI4 He Gu ("Vale de encontro")', where: 'Dorso da mão, no ponto mais alto do músculo entre o polegar e o indicador quando estão juntos.', use: 'Dor de cabeça. NÃO usar na gravidez.', arm: 0, hand: true },
+  { id: 'Yintang', name: 'Yintang ("Salão da impressão")', where: 'Entre as sobrancelhas, no meio.', use: 'Ansiedade, relaxamento.', local: [0, 0.04, 0.115], part: 'head' },
+  { id: 'Taiyang', name: 'Taiyang ("Yang supremo")', where: 'Na têmpora: entre o fim da sobrancelha e o canto do olho, um dedo pra trás, na depressão sensível.', use: 'Dor de cabeça.', local: [0.1, 0.03, 0.06], part: 'head' },
+  { id: 'CV17', name: 'CV17 Dan Zhong ("Centro do peito")', where: 'No meio do esterno, numa leve depressão na linha do centro do peito.', use: 'Ansiedade, náusea. Pressão leve, de cima pra baixo.', local: [0, 0.36, 0.105], part: 'chest' },
+  { id: 'ST36', name: 'ST36 Zu San Li ("Três milhas")', where: '4 dedos abaixo da patela, um dedo pra fora da canela.', use: 'Náusea, cansaço geral.', leg: true },
+  { id: 'GB20', name: 'GB20 Feng Chi ("Lago do vento")', where: 'Na nuca, logo abaixo da borda do crânio, na depressão entre os músculos (o boneco vira de costas).', use: 'Dor de cabeça, tensão no pescoço e ombros.', local: [0.06, -0.08, -0.11], part: 'head', back: true }
+];
+function pointWorld(d, pt) {
+  if (pt.part === 'head') { const v = new THREE.Vector3(...pt.local); return d.head.localToWorld(v); }
+  if (pt.part === 'chest') return d.chest.localToWorld(new THREE.Vector3(...pt.local));
+  if (pt.leg) return d.legs[1].knee.localToWorld(new THREE.Vector3(0.03, -0.09, 0.06));
+  const a = d.arms[pt.arm];
+  if (pt.hand) return a.hand.localToWorld(new THREE.Vector3(0, 0.0, -0.045));
+  return a.fo.localToWorld(new THREE.Vector3(pt.sideOff || 0, -0.27 + pt.along, 0.045));
+}
+function startPoints() {
+  mode = 'points'; resetScene(); placePanel('side');
+  S = { order: shuffle([...POINTS.keys()]), i: -1, right: 0, skipped: 0 };
+  dummy.pose = { arms: 'palmsUp', still: true };
+  nextPoint();
+}
+function showPoint() {
+  if (S.found || !S.pt) return nextPoint();
+  S.found = true; S.skipped++;
+  marker(pointWorld(dummy, S.pt), 0xffe14a, 0.025);
+  panel.draw(`Era aqui: ${S.pt.id}`, [S.pt.name, 'Pra que serve: ' + S.pt.use, 'O ponto amarelo mostra o lugar. Como usar: pressão leve e firme, 1 a 2 minutos, respirando devagar.'], grid([['Próximo', 'pnext'], ['Menu', 'menu', true]], 480));
+}
+function nextPoint() {
+  clearMarkers(); S.i++;
+  if (S.i >= S.order.length) return finishPoints();
+  const pt = POINTS[S.order[S.i]]; S.pt = pt; S.found = false; S.t0 = performance.now();
+  dummy.pose = { arms: 'palmsUp', still: true, bodyYaw: pt.back ? Math.PI : 0 };
+  panel.draw(`Toque o ponto: ${pt.id}`, [pt.name, 'Onde fica: ' + pt.where, 'Encoste a luva no boneco nesse lugar. Se travar, pule e veja.'], grid([['Mostrar e pular', 'skip', true], ['Menu', 'menu', true]], 470));
+}
+function updatePoints() {
+  if (!S.pt || S.done) return;
+  const p = pointWorld(dummy, S.pt);
+  if (!S.found) {
+    if (performance.now() - S.t0 > 600) for (const g of gloves) if (g.active && g.pos.distanceTo(p) < 0.055) {
+      S.found = true; S.right++; beep(990, 0.08); pulse(0.5, 40);
+      marker(p, 0x7dff6a, 0.025);
+      panel.draw(`Achou: ${S.pt.id}`, [S.pt.name, 'Pra que serve: ' + S.pt.use, 'Como usar: pressão leve e firme com a ponta do dedo, 1 a 2 minutos, respirando devagar. Não aperte sobre pele machucada, hematoma ou cicatriz recente.'], grid([['Próximo', 'pnext'], ['Menu', 'menu', true]], 480));
+      S.i_lock = true; return;
+    }
+  }
+}
+function finishPoints() {
+  S.done = true; clearMarkers(); dummy.pose = { arms: 'relaxed' }; placePanel('center');
+  store.add({ date: new Date().toLocaleDateString('pt-BR'), title: 'Acupressão', summary: `${S.right}/${POINTS.length} achados` });
+  panel.draw('Pontos terminados', [`Achou ${S.right} de ${POINTS.length} sozinho.`, 'Estes pontos são de autocuidado (relaxar, dor de cabeça, náusea), tirados do manual de acupressão. Não substituem o médico.'], grid([['De novo', 'points'], ['Menu', 'menu', true]], 400));
+}
+
+// ------------------------------------------------------------------ escolha de nível 1 a 10
+function levelMenu(title, lines, prefix) {
+  mode = 'menu'; resetScene(); dummy.pose = { arms: 'relaxed' }; placePanel('center');
+  const b = []; for (let i = 1; i <= 10; i++) b.push([String(i), prefix + i]);
+  panel.draw(title, lines, grid(b, 360, 5, 76, 14).concat([{ label: 'Voltar', action: 'menu', alt: true, x: 44, y: 560, w: 936, h: 70 }]));
+}
+const today = () => new Date().toLocaleDateString('pt-BR');
+// ------------------------------------------------------------------ sparring
+function startSpar(level) {
+  mode = 'spar'; resetScene(); placePanel('side');
+  dummy.pose = { arms: 'guard', bladed: true };
+  const L = { name: 'Nível ' + level, tell: Math.max(0.08, 0.75 - 0.067 * level), feint: Math.min(0.3, 0.035 * (level - 1)), gap: [Math.max(0.35, 2.2 - 0.19 * level), Math.max(0.8, 3.3 - 0.25 * level)], speed: 0.9 + 0.06 * level };
+  S = { spar: true, level, L, n: 0, total: 1e9, block: 0, dodge: 0, hit: 0, feint: 0, feintFail: 0, counter: 0, counterTry: 0, state: 'wait', timer: 2.5, round: 90, elapsed: 0, t: 0, clean: 0, body: 0, blocked: 0, defended: 0, cd: [0, 0] };
+  sparHud('Luvas no rosto. Começa em 2 segundos.');
+}
+function sparHud(t) {
+  if (t !== undefined) S.lastMsg = t; else t = S.lastMsg;
+  const left = Math.max(0, Math.ceil(S.round - S.elapsed));
+  panel.draw(`Sparring • ${S.L.name}`, [`Tempo: ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`, `Seus socos: ${S.clean} limpos na cabeça, ${S.body} no corpo, ${S.blocked} bloqueados`, `Defendeu: ${S.block + S.dodge}   Levou: ${S.hit}`, t || ''], grid([['Parar', 'menu', true]], 450, 1));
+}
+function updateSpar(dt) {
+  if (S.done) return;
+  S.elapsed += dt;
+  if (S.elapsed >= S.round) return finishSpar();
+  // o boneco se movimenta (para enquanto solta o golpe)
+  if (S.state !== 'strike') {
+    S.t += dt * (0.6 + 0.05 * S.level);
+    placeDummy(dummy, 1.0 + 0.12 * Math.sin(S.t * 1.3), 0.3 * Math.sin(S.t));
+  }
+  // seus socos nele
+  const d = dummy;
+  const headC = d.head.getWorldPosition(new THREE.Vector3());
+  const bodyC = d.chestBox.getWorldPosition(new THREE.Vector3());
+  const hands = [d.handWorld(0), d.handWorld(1)];
+  gloves.forEach((g, i) => {
+    S.cd[i] -= dt;
+    if (!g.active || S.cd[i] > 0) return;
+    if (renderer.xr.isPresenting && g.speed < 1.4) return;
+    const onHead = g.pos.distanceTo(headC) < 0.16, onBody = !onHead && g.pos.distanceTo(bodyC) < 0.22;
+    if (!onHead && !onBody) return;
+    S.cd[i] = 0.35;
+    const open = S.state === 'open' || S.state === 'strike' || S.state === 'tell';
+    if (!open && hands.some(h => h.distanceTo(g.pos) < 0.14)) { S.blocked++; beep(330, 0.05); pulse(0.4, 30); sparHud('Bloqueado. Espere a guarda abrir ou vá no corpo.'); return; }
+    if (onHead) { S.clean++; d.headKnock = 0.5; d.knock = 0.12; beep(1000, 0.05); pulse(0.8, 60); sparHud('Na cara!'); }
+    else { S.body++; d.knock = 0.25; beep(800, 0.05); pulse(0.7, 50); sparHud('No corpo!'); }
+  });
+  if (Math.floor(S.elapsed) !== Math.floor(S.elapsed - dt)) sparHud(S.lastMsg);
+  updateDefense(dt);
+}
+function finishSpar() {
+  S.done = true; dummy.attack = null; dummy.pose.arms = 'relaxed'; placeDummy(dummy, 0.95, 0); placePanel('center');
+  const def = S.block + S.dodge, tot = def + S.hit;
+  const summary = `${S.clean + S.body} socos (${S.clean} na cabeça), ${S.blocked} bloqueados, defendeu ${def}/${tot}`;
+  store.add({ date: today(), title: 'Sparring N' + S.level, summary });
+  panel.draw('Fim do round', [`Socos que entraram: ${S.clean + S.body} (${S.clean} na cabeça, ${S.body} no corpo).`, `Bloqueados pela guarda dele: ${S.blocked}.`, `Você defendeu ${def} de ${tot} ataques.`, S.blocked > S.clean + S.body ? 'Dica: bata logo depois de defender, quando a guarda dele abre, e mude a altura (corpo/cabeça).' : 'Bom round. Descanse 1 minuto e faça outro.'], grid([['Outro round', 'sp:' + S.level], ['Menu', 'menu', true]], 450));
+}
+// ------------------------------------------------------------------ ritmo: socos (estilo Guitar Hero)
+const BEAT = {
+  jab: { label: 'JAB', hand: 0, lat: -0.09, dy: -0.04, dir: 'fwd' },
+  direto: { label: 'DIRETO', hand: 1, lat: 0.07, dy: -0.04, dir: 'fwd' },
+  upL: { label: 'UPPER', hand: 0, lat: -0.08, dy: -0.28, dir: 'up' },
+  upR: { label: 'UPPER', hand: 1, lat: 0.08, dy: -0.28, dir: 'up' },
+  hookL: { label: 'CRUZADO', hand: 0, lat: 0.03, dy: -0.04, dir: 'right' },
+  hookR: { label: 'CRUZADO', hand: 1, lat: -0.03, dy: -0.04, dir: 'left' }
+};
+const COMBOS = [[['jab'], ['direto'], ['upL'], ['upR'], ['hookL'], ['hookR']],
+  [['jab', 'direto'], ['jab', 'jab'], ['direto', 'hookL'], ['jab', 'upR'], ['upR', 'hookL'], ['hookL', 'direto']],
+  [['jab', 'direto', 'hookL'], ['jab', 'direto', 'upL'], ['jab', 'jab', 'direto'], ['upR', 'hookL', 'direto'], ['direto', 'hookL', 'direto'], ['jab', 'hookR', 'upL']]];
+function pickCombo(level) {
+  const tier = level <= 2 ? 0 : level <= 5 ? (Math.random() < 0.5 ? 0 : 1) : Math.floor(Math.random() * 3);
+  const list = COMBOS[tier]; return list[Math.floor(Math.random() * list.length)];
+}
+function startBeat(level) {
+  mode = 'beat'; resetScene(); dummy.root.visible = false; placePanel('side');
+  S = { level, v: 1.4 + 0.5 * level, total: 40, spawned: 0, queue: [], next: 1.5, objs: [], hits: 0, wrongHand: 0, wrongDir: 0, miss: 0, streak: 0, best: 0 };
+  beatHud('Guarda alta. Os alvos vêm da frente.');
+}
+function beatHud(t) {
+  if (S.mix) { if (t) MIX.msg = t; return mixHud(); }
+  panel.draw(`Ritmo: socos • vel. ${S.level}`, [`Alvo ${Math.min(S.spawned, S.total)} de ${S.total}`, `Certos: ${S.hits}   Sequência: ${S.streak} (melhor ${S.best})`, `Mão errada: ${S.wrongHand}   Golpe errado: ${S.wrongDir}   Passou: ${S.miss}`, t || ''], grid([['Parar', 'menu', true]], 450, 1));
+}
+function padMesh(type) {
+  const b = BEAT[type];
+  const m = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.17, 0.05), new THREE.MeshStandardMaterial({ color: b.hand ? 0xff8a2a : 0x3d8bff, emissive: b.hand ? 0x502000 : 0x001850 }));
+  m.add(new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry), new THREE.LineBasicMaterial({ color: 0xffffff })));
+  const face = new THREE.Mesh(new THREE.CircleGeometry(0.055, 20), new THREE.MeshBasicMaterial({ color: 0xffffff })); face.position.z = 0.027; m.add(face);
+  const lab = textSprite(b.label, 0.22); lab.position.set(0, 0.16, 0); m.add(lab);
+  m.userData.hand = b.hand; face.userData.hand = b.hand; lab.userData.hand = b.hand;
+  return m;
+}
+function updateBeat(dt) {
+  if (S.done) return;
+  const spacing = Math.max(0.22, 0.6 - 0.04 * S.level);
+  S.next -= dt;
+  if (S.next <= 0 && S.spawned < S.total) {
+    const combo = pickCombo(S.level);
+    combo.forEach((t, k) => S.queue.push({ t, at: k * spacing }));
+    S.next = Math.max(0.5, 2.4 - 0.2 * S.level) + combo.length * spacing;
+  }
+  for (const q of S.queue) q.at -= dt;
+  while (S.queue.length && S.queue[0].at <= 0 && S.spawned < S.total) {
+    const q = S.queue.shift(); const b = BEAT[q.t];
+    const hp = at(0.45, b.lat, frame.headY + b.dy);
+    const m = padMesh(q.t); scene.add(m); markers.push(m);
+    const n = b.dir === 'fwd' ? frame.fwd.clone().negate()
+      : b.dir === 'up' ? frame.fwd.clone().multiplyScalar(-0.6).add(new THREE.Vector3(0, -0.8, 0))
+      : b.dir === 'right' ? frame.fwd.clone().multiplyScalar(-0.5).add(frame.right.clone().multiplyScalar(-0.85))
+      : frame.fwd.clone().multiplyScalar(-0.5).add(frame.right.clone().multiplyScalar(0.85));
+    S.objs.push({ m, type: q.t, b, hp, along: 5, n: n.normalize() });
+    S.spawned++;
+  }
+  if (S.queue.length && S.spawned >= S.total) S.queue = [];
+  for (let i = S.objs.length - 1; i >= 0; i--) {
+    const o = S.objs[i];
+    o.along -= S.v * dt;
+    o.m.position.copy(o.hp).add(frame.fwd.clone().multiplyScalar(o.along));
+    o.m.lookAt(o.m.position.clone().add(o.n));
+    let res = null;
+    if (o.along < 0.7 && o.along > -0.3) {
+      for (let gi = 0; gi < 2; gi++) {
+        const g = gloves[gi];
+        if (!g.active || g.pos.distanceTo(o.m.position) > 0.15) continue;
+        if (renderer.xr.isPresenting && g.speed < 1.0) continue;
+        if (gi !== o.b.hand) { res = 'hand'; break; }
+        if (renderer.xr.isPresenting) {
+          const vn = g.vel.clone().normalize();
+          const ok = o.b.dir === 'fwd' ? vn.dot(frame.fwd) > 0.45 : o.b.dir === 'up' ? vn.y > 0.45
+            : o.b.dir === 'right' ? vn.dot(frame.right) > 0.35 : vn.dot(frame.right) < -0.35;
+          if (!ok) { res = 'dir'; break; }
+        }
+        res = 'ok'; break;
+      }
+    }
+    if (!res && o.along <= -0.3) res = 'miss';
+    if (!res) continue;
+    scene.remove(o.m); markers = markers.filter(x => x !== o.m); S.objs.splice(i, 1);
+    if (res === 'ok') { S.hits++; S.streak++; S.best = Math.max(S.best, S.streak); beep(900 + Math.min(S.streak, 20) * 20, 0.05); pulse(0.7, 40); beatHud('Boa!'); }
+    else { S.streak = 0; if (res === 'hand') { S.wrongHand++; beep(220, 0.1); beatHud('Mão errada: azul = esquerda, laranja = direita.'); } else if (res === 'dir') { S.wrongDir++; beep(260, 0.1); beatHud(o.b.dir === 'up' ? 'UPPER é de baixo pra cima.' : o.b.dir === 'fwd' ? 'JAB/DIRETO é reto pra frente.' : 'CRUZADO vem por fora, de lado.'); } else { S.miss++; beep(160, 0.12); beatHud('Passou!'); } }
+  }
+  if (S.spawned >= S.total && !S.objs.length && !S.queue.length) finishBeat();
+}
+function finishBeat() {
+  S.done = true; if (S.mix) return; dummy.root.visible = true; placePanel('center');
+  const pct = Math.round(100 * S.hits / S.total);
+  store.add({ date: today(), title: 'Ritmo socos v' + S.level, summary: `${pct}% certos, sequência ${S.best}` });
+  panel.draw('Fim da sequência', [`Acertou ${S.hits} de ${S.total} (${pct}%). Melhor sequência: ${S.best}.`, `Mão errada: ${S.wrongHand}   Golpe errado: ${S.wrongDir}   Passou: ${S.miss}`, pct >= 85 ? 'Acima de 85%: suba a velocidade.' : 'Fique nessa velocidade até passar de 85%.'], grid([['De novo', 'bt:' + S.level], ['Mais rápido', 'bt:' + Math.min(10, S.level + 1)], ['Menu', 'menu', true]], 430, 3));
+}
+// ------------------------------------------------------------------ ritmo: esquiva
+function startDodgeR(level) {
+  mode = 'dodgeR'; resetScene(); dummy.root.visible = false; placePanel('side');
+  S = { level, v: 1.4 + 0.5 * level, total: 30, spawned: 0, next: 1.5, objs: [], ok: 0, hit: 0, streak: 0, best: 0 };
+  dodgeHud('Fique solto, joelhos levemente dobrados.');
+}
+function dodgeHud(t) {
+  if (S.mix) { if (t) MIX.msg = t; return mixHud(); }
+  panel.draw(`Ritmo: esquiva • vel. ${S.level}`, [`Golpe ${Math.min(S.spawned, S.total)} de ${S.total}`, `Esquivou: ${S.ok}   Levou: ${S.hit}`, `Sequência: ${S.streak} (melhor ${S.best})`, t || ''], grid([['Parar', 'menu', true]], 450, 1));
+}
+function spawnDodge() {
+  const r = Math.random();
+  const type = r < 0.45 ? 'reto' : r < 0.7 ? 'upper' : 'cruzado';
+  let m, pos, vel;
+  if (type === 'cruzado') {
+    m = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.09, 0.09), new THREE.MeshStandardMaterial({ color: 0xffb020, emissive: 0x402800 }));
+    const y = head.y - 0.02; m.userData.y = y;
+    pos = frame.pos.clone().add(frame.fwd.clone().multiplyScalar(5)).setY(y);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), frame.right);
+    vel = frame.fwd.clone().multiplyScalar(-S.v);
+  } else {
+    m = new THREE.Mesh(new THREE.SphereGeometry(0.09, 18, 12), new THREE.MeshStandardMaterial({ color: 0xff3a3a, emissive: 0x400000 }));
+    const tgt = head.clone();
+    pos = tgt.clone().add(frame.fwd.clone().multiplyScalar(5)); if (type === 'upper') pos.y -= 1.1;
+    vel = tgt.clone().sub(pos).setLength(S.v);
+  }
+  const lab = textSprite(type === 'cruzado' ? 'ABAIXE' : type === 'upper' ? 'UPPER' : 'DESVIE', 0.26); lab.position.y = 0.16; m.add(lab);
+  if (type === 'cruzado') lab.position.set(0, 0.16, 0);
+  m.position.copy(pos); scene.add(m); markers.push(m);
+  S.objs.push({ m, type, vel }); S.spawned++;
+}
+function updateDodgeR(dt) {
+  if (S.done) return;
+  S.next -= dt;
+  if (S.next <= 0 && S.spawned < S.total) {
+    spawnDodge();
+    const base = Math.max(0.45, 2.3 - 0.19 * S.level);
+    S.next = S.mix ? base * 2.2 + Math.random() : S.level >= 4 && Math.random() < 0.3 ? Math.max(0.35, 0.8 - 0.04 * S.level) : base;   // às vezes vem em dupla
+  }
+  for (let i = S.objs.length - 1; i >= 0; i--) {
+    const o = S.objs[i];
+    o.m.position.addScaledVector(o.vel, dt);
+    const along = o.m.position.clone().sub(head).dot(frame.fwd);
+    if (along > 0) continue;
+    let hit;
+    if (o.type === 'cruzado') {
+      const lat = Math.abs(head.clone().sub(o.m.position).dot(frame.right));
+      hit = head.y > o.m.userData.y - 0.16 && lat < 0.55;
+    } else hit = head.distanceTo(o.m.position) < 0.2;
+    scene.remove(o.m); markers = markers.filter(x => x !== o.m); S.objs.splice(i, 1);
+    if (hit) { S.hit++; S.streak = 0; flash(0xff2200); pulse(1, 150); beep(110, 0.2, 0.2); dodgeHud(o.type === 'cruzado' ? 'Barra larga: tem que abaixar.' : 'Tire a cabeça da linha, pro lado.'); }
+    else { S.ok++; S.streak++; S.best = Math.max(S.best, S.streak); beep(760, 0.05); dodgeHud('Esquivou!'); }
+  }
+  if (S.spawned >= S.total && !S.objs.length) {
+    S.done = true; if (S.mix) return;
+    dummy.root.visible = true; placePanel('center');
+    const pct = Math.round(100 * S.ok / S.total);
+    store.add({ date: today(), title: 'Ritmo esquiva v' + S.level, summary: `${pct}% esquivados, sequência ${S.best}` });
+    panel.draw('Fim da sequência', [`Esquivou ${S.ok} de ${S.total} (${pct}%). Melhor sequência: ${S.best}.`, pct >= 85 ? 'Acima de 85%: suba a velocidade.' : 'Fique nessa velocidade até passar de 85%.'], grid([['De novo', 'dg:' + S.level], ['Mais rápido', 'dg:' + Math.min(10, S.level + 1)], ['Menu', 'menu', true]], 430, 3));
+  }
+}
+
+// ------------------------------------------------------------------ ritmo: misto (bater + desviar)
+let MIX = null;
+function startMix(level) {
+  mode = 'mix'; resetScene(); dummy.root.visible = false; placePanel('side');
+  const SB = { mix: true, level, v: 1.4 + 0.5 * level, total: 36, spawned: 0, queue: [], next: 1.5, objs: [], hits: 0, wrongHand: 0, wrongDir: 0, miss: 0, streak: 0, best: 0 };
+  const SD = { mix: true, level, v: 1.4 + 0.5 * level, total: 14, spawned: 0, next: 3.5, objs: [], ok: 0, hit: 0, streak: 0, best: 0 };
+  MIX = { level, SB, SD, msg: 'Guarda alta e cabeça solta.' };
+  S = { mixRoot: true, level, done: false };
+  mixHud();
+}
+function mixHud() {
+  const { SB, SD } = MIX;
+  panel.draw(`Ritmo: misto • vel. ${MIX.level}`, [`Alvos: ${SB.hits} certos de ${SB.spawned}/${SB.total}   (mão errada ${SB.wrongHand}, golpe errado ${SB.wrongDir}, passou ${SB.miss})`, `Esquivas: ${SD.ok} de ${SD.spawned}/${SD.total}   Levou: ${SD.hit}`, MIX.msg || ''], grid([['Parar', 'menu', true]], 450, 1));
+}
+function updateMix(dt) {
+  if (!MIX || S.done) return;
+  const root = S;
+  S = MIX.SB; if (!S.done) updateBeat(dt);
+  S = MIX.SD; if (!S.done) updateDodgeR(dt);
+  S = root;
+  if (MIX.SB.done && MIX.SD.done) finishMix();
+}
+function finishMix() {
+  S.done = true; dummy.root.visible = true; placePanel('center');
+  const { SB, SD } = MIX;
+  const pb = Math.round(100 * SB.hits / SB.total), pd = Math.round(100 * SD.ok / SD.total);
+  store.add({ date: today(), title: 'Ritmo misto v' + MIX.level, summary: `alvos ${pb}%, esquivas ${pd}%` });
+  panel.draw('Fim da sequência', [`Alvos: ${SB.hits} de ${SB.total} (${pb}%). Melhor sequência: ${SB.best}.`, `Esquivas: ${SD.ok} de ${SD.total} (${pd}%).`, pb >= 85 && pd >= 85 ? 'Os dois acima de 85%: suba a velocidade.' : 'Fique nessa velocidade até passar de 85% nos dois.'], grid([['De novo', 'mx:' + MIX.level], ['Mais rápido', 'mx:' + Math.min(10, MIX.level + 1)], ['Menu', 'menu', true]], 430, 3));
+}
+
+// ------------------------------------------------------------------ órgãos vitais (dummy com pontuação de incapacitação)
+// Desenho próprio dos órgãos na frente/costas do papelão (não é cópia de pôster)
+function organCanvas(side) {
+  const c = document.createElement('canvas'); c.width = 380; c.height = 500;
+  const x = c.getContext('2d');
+  x.fillStyle = '#c8a26b'; x.fillRect(0, 0, 380, 500);
+  x.strokeStyle = '#3b2a18'; x.lineWidth = 3; x.strokeRect(1, 1, 378, 498);
+  const blob = (fill, pts, label, lx, ly) => {
+    x.fillStyle = fill; x.strokeStyle = 'rgba(40,20,10,.7)'; x.lineWidth = 2;
+    x.beginPath(); x.moveTo(pts[0], pts[1]); for (let i = 2; i < pts.length; i += 6) x.bezierCurveTo(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], pts[i + 4], pts[i + 5]);
+    x.closePath(); x.fill(); x.stroke();
+    if (label) { x.fillStyle = '#1b120a'; x.font = '600 17px Archivo, sans-serif'; x.textAlign = 'center'; x.fillText(label, lx, ly); }
+  };
+  // y=0 do canvas = ombros (topo da caixa), y=500 = cintura. Lado esquerdo do BONECO = direita do canvas (ele está de frente pra você)
+  if (side === 'front') {
+    // costelas e esterno
+    x.strokeStyle = 'rgba(245,235,215,.55)'; x.lineWidth = 7;
+    for (let i = 0; i < 7; i++) { const y = 70 + i * 30; x.beginPath(); x.moveTo(190, y); x.quadraticCurveTo(300, y + 10, 330, y + 50); x.stroke(); x.beginPath(); x.moveTo(190, y); x.quadraticCurveTo(80, y + 10, 50, y + 50); x.stroke(); }
+    x.fillStyle = 'rgba(245,235,215,.8)'; x.fillRect(178, 40, 24, 200);
+    blob('#e39a9a', [175, 50, 120, 40, 60, 120, 60, 250, 90, 280, 150, 270, 175, 230], 'pulmão D', 115, 175);
+    blob('#e39a9a', [205, 50, 260, 40, 320, 120, 320, 250, 290, 280, 230, 270, 215, 230], 'pulmão E', 270, 175);
+    blob('#c0392b', [195, 150, 230, 130, 265, 170, 250, 220, 235, 245, 205, 255, 190, 240], 'coração', 228, 205);
+    blob('#7b3f2a', [50, 270, 120, 250, 200, 265, 215, 300, 180, 340, 90, 345, 55, 320], 'fígado', 125, 305);
+    blob('#d98c5f', [215, 280, 270, 260, 315, 290, 300, 335, 270, 360, 225, 345, 215, 310], 'estômago', 265, 318);
+    blob('#7d4a8c', [318, 270, 345, 265, 355, 300, 345, 330, 330, 335, 318, 315, 318, 290], '', 0, 0);
+    x.fillStyle = '#1b120a'; x.font = '600 14px Archivo'; x.textAlign = 'center'; x.fillText('baço', 338, 260);
+    x.strokeStyle = 'rgba(80,30,20,.6)'; x.lineWidth = 2; x.setLineDash([6, 5]); x.beginPath(); x.moveTo(40, 262); x.quadraticCurveTo(190, 225, 340, 262); x.stroke(); x.setLineDash([]);
+    blob('#e8b08a', [80, 380, 140, 360, 240, 360, 300, 380, 310, 470, 190, 495, 70, 470], 'intestinos', 190, 440);
+    x.fillStyle = '#1b120a'; x.font = '600 13px Archivo'; x.fillText('diafragma', 190, 252);
+  } else {
+    x.fillStyle = 'rgba(245,235,215,.85)'; for (let i = 0; i < 16; i++) x.fillRect(180, 20 + i * 30, 20, 22);
+    blob('#e39a9a', [170, 50, 110, 40, 55, 120, 55, 250, 90, 280, 150, 270, 170, 230], 'pulmão E', 110, 175);
+    blob('#e39a9a', [210, 50, 270, 40, 325, 120, 325, 250, 290, 280, 230, 270, 210, 230], 'pulmão D', 270, 175);
+    blob('#8e3b2f', [95, 300, 130, 285, 150, 320, 140, 370, 115, 385, 95, 360, 92, 330], 'rim E', 122, 405);
+    blob('#8e3b2f', [285, 300, 250, 285, 230, 320, 240, 370, 265, 385, 285, 360, 288, 330], 'rim D', 258, 405);
+    x.fillStyle = '#1b120a'; x.font = '600 15px Archivo'; x.textAlign = 'center'; x.fillText('coluna', 190, 490);
+  }
+  return new THREE.CanvasTexture(c);
+}
+function headCanvas() {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 256; const x = c.getContext('2d');
+  x.fillStyle = '#c8a26b'; x.fillRect(0, 0, 256, 256);
+  x.fillStyle = '#e7b3b8'; x.strokeStyle = 'rgba(60,20,20,.7)'; x.lineWidth = 3;
+  x.beginPath(); x.ellipse(128, 100, 105, 78, 0, 0, Math.PI * 2); x.fill(); x.stroke();
+  x.strokeStyle = 'rgba(120,50,60,.6)'; x.lineWidth = 2;
+  for (let i = 0; i < 9; i++) { x.beginPath(); x.moveTo(40 + i * 20, 40 + (i % 2) * 20); x.bezierCurveTo(60 + i * 20, 80, 30 + i * 20, 110, 55 + i * 20, 150); x.stroke(); }
+  x.fillStyle = '#1b120a'; x.font = '600 24px Archivo'; x.textAlign = 'center'; x.fillText('cérebro', 128, 215);
+  return new THREE.CanvasTexture(c);
+}
+const ORG = { front: null, back: null, head: null, origChest: null, origHead: null };
+function setOrgans(on) {
+  const cb = dummy.chestBox, hb = dummy.head.children[0];
+  if (!ORG.origChest) { ORG.origChest = cb.material; ORG.origHead = hb.material; }
+  if (on) {
+    ORG.front = ORG.front || organCanvas('front'); ORG.back = ORG.back || organCanvas('back'); ORG.head = ORG.head || headCanvas();
+    const base = ORG.origChest, mk = t => new THREE.MeshStandardMaterial({ map: t, roughness: 0.95 });
+    cb.material = [base, base, base, base, mk(ORG.front), mk(ORG.back)];
+    const hm = mk(ORG.head); hb.material = [hm, hm, mk(ORG.head), ORG.origHead, ORG.origHead, ORG.origHead];
+  } else { cb.material = ORG.origChest; hb.material = ORG.origHead; }
+}
+// zonas: parte do boneco, posição local, raio, gravidade base (0-100), nome, órgão/estrutura, efeitos por faixa de %
+const VZ = [
+  { part: 'head', p: [0, -0.1, 0.09], r: 0.06, base: 92, name: 'Queixo / mandíbula', org: 'cérebro (o queixo gira a cabeça e o cérebro balança)', fx: [[25, 'zonzo por alguns segundos'], [55, 'NOCAUTE provável (concussão)'], [80, 'mandíbula fraturada + nocaute']], ko: 55 },
+  { part: 'head', p: [0.1, 0.03, 0.03], r: 0.05, base: 88, name: 'Têmpora esquerda', org: 'cérebro / osso temporal', fx: [[30, 'tontura, visão turva'], [55, 'NOCAUTE provável'], [80, 'fratura do osso temporal: risco de hemorragia dentro do crânio']], ko: 55 },
+  { part: 'head', p: [-0.1, 0.03, 0.03], r: 0.05, base: 88, name: 'Têmpora direita', org: 'cérebro / osso temporal', fx: [[30, 'tontura, visão turva'], [55, 'NOCAUTE provável'], [80, 'fratura do osso temporal: risco de hemorragia dentro do crânio']], ko: 55 },
+  { part: 'head', p: [0, -0.01, 0.12], r: 0.04, base: 50, name: 'Nariz', org: 'ossos nasais', fx: [[15, 'olhos lacrimejam, visão embaça'], [35, 'sangramento nasal'], [55, 'nariz quebrado']] },
+  { part: 'head', p: [0.05, 0.03, 0.11], r: 0.03, base: 62, name: 'Olho esquerdo', org: 'olho / órbita', fx: [[20, 'visão comprometida desse lado'], [60, 'fratura da órbita (osso ao redor do olho)']] },
+  { part: 'head', p: [-0.05, 0.03, 0.11], r: 0.03, base: 62, name: 'Olho direito', org: 'olho / órbita', fx: [[20, 'visão comprometida desse lado'], [60, 'fratura da órbita (osso ao redor do olho)']] },
+  { part: 'head', p: [0, 0.08, 0.11], r: 0.05, base: 25, name: 'Testa', org: 'osso frontal (o mais resistente)', fx: [[0, 'pouco efeito; o risco maior é quebrar a SUA mão'], [20, 'zonzo leve']] },
+  { part: 'head', p: [0, -0.02, -0.11], r: 0.06, base: 82, name: 'Nuca', org: 'cerebelo / coluna cervical', fx: [[30, 'tontura forte'], [55, 'NOCAUTE provável'], [75, 'risco grave de lesão na coluna cervical']], ko: 55 },
+  { part: 'head', p: [0, -0.06, 0.1], r: 0.03, base: 35, name: 'Boca', org: 'dentes / lábios', fx: [[15, 'corte no lábio'], [40, 'dente quebrado']] },
+  { part: 'chest', p: [0, 0.56, 0.05], r: 0.04, base: 88, name: 'Garganta', org: 'traqueia / laringe', fx: [[20, 'tosse, falta de ar'], [50, 'laringe lesionada: não consegue respirar direito'], [80, 'RISCO DE MORTE: alvo só pra perigo real']] },
+  { part: 'chest', p: [0.05, 0.56, 0.01], r: 0.035, base: 70, name: 'Lateral do pescoço (E)', org: 'artéria carótida / nervo vago', fx: [[30, 'tontura'], [60, 'pode DESMAIAR (queda de pressão)']], ko: 60 },
+  { part: 'chest', p: [-0.05, 0.56, 0.01], r: 0.035, base: 70, name: 'Lateral do pescoço (D)', org: 'artéria carótida / nervo vago', fx: [[30, 'tontura'], [60, 'pode DESMAIAR (queda de pressão)']], ko: 60 },
+  { part: 'chest', p: [0.12, 0.5, 0.06], r: 0.05, base: 58, name: 'Clavícula esquerda', org: 'clavícula', fx: [[30, 'dor forte no ombro'], [60, 'clavícula fraturada: braço esquerdo fica sem força']] },
+  { part: 'chest', p: [-0.12, 0.5, 0.06], r: 0.05, base: 58, name: 'Clavícula direita', org: 'clavícula', fx: [[30, 'dor forte no ombro'], [60, 'clavícula fraturada: braço direito fica sem força']] },
+  { part: 'chest', p: [0, 0.3, 0.1], r: 0.05, base: 68, name: 'Plexo solar', org: 'diafragma / nervos do plexo', fx: [[25, 'perde o fôlego'], [50, 'diafragma trava: não consegue respirar por alguns segundos, se dobra'], [80, 'processo xifoide (ponta do esterno) pode quebrar']] },
+  { part: 'chest', p: [0.04, 0.4, 0.1], r: 0.05, base: 52, name: 'Esterno / coração', org: 'esterno, coração atrás', fx: [[25, 'dor no peito, perde o ar'], [70, 'esterno trincado; batida forte no momento errado pode até parar o coração (raro)']] },
+  { part: 'chest', p: [-0.14, 0.16, 0.09], r: 0.07, base: 86, name: 'Fígado (lado direito dele)', org: 'fígado', fx: [[30, 'dor forte e atrasada'], [50, 'dor paralisante: cai no chão em segundos'], [85, 'laceração do fígado: HEMORRAGIA interna']], ko: 50 },
+  { part: 'chest', p: [0.15, 0.17, 0.08], r: 0.06, base: 66, name: 'Baço (lado esquerdo dele)', org: 'baço + costelas flutuantes', fx: [[30, 'dor forte do lado'], [50, 'costela flutuante trincada'], [80, 'baço rompido: HEMORRAGIA interna']] },
+  { part: 'chest', p: [0.05, 0.2, 0.1], r: 0.05, base: 42, name: 'Estômago', org: 'estômago', fx: [[25, 'perde o ar, enjoo'], [60, 'pode vomitar']] },
+  { part: 'chest', p: [0.18, 0.34, 0.03], r: 0.06, base: 50, name: 'Costelas (E)', org: 'costelas + pulmão esquerdo', fx: [[30, 'costela trincada'], [65, 'costela quebrada'], [85, 'costela quebrada pode PERFURAR o pulmão esquerdo']] },
+  { part: 'chest', p: [-0.18, 0.34, 0.03], r: 0.06, base: 50, name: 'Costelas (D)', org: 'costelas + pulmão direito', fx: [[30, 'costela trincada'], [65, 'costela quebrada'], [85, 'costela quebrada pode PERFURAR o pulmão direito']] },
+  { part: 'chest', p: [0.1, 0.42, 0.1], r: 0.06, base: 22, name: 'Peitoral esquerdo', org: 'músculo peitoral (protege o pulmão)', fx: [[0, 'pouco efeito, o músculo absorve'], [60, 'costela embaixo pode trincar']] },
+  { part: 'chest', p: [-0.1, 0.42, 0.1], r: 0.06, base: 22, name: 'Peitoral direito', org: 'músculo peitoral (protege o pulmão)', fx: [[0, 'pouco efeito, o músculo absorve'], [60, 'costela embaixo pode trincar']] },
+  { part: 'chest', p: [0.1, 0.12, -0.1], r: 0.06, base: 74, name: 'Rim esquerdo (costas)', org: 'rim esquerdo', fx: [[30, 'dor intensa nas costas'], [55, 'dor que derruba'], [80, 'lesão renal: HEMORRAGIA interna']], ko: 60 },
+  { part: 'chest', p: [-0.1, 0.12, -0.1], r: 0.06, base: 74, name: 'Rim direito (costas)', org: 'rim direito', fx: [[30, 'dor intensa nas costas'], [55, 'dor que derruba'], [80, 'lesão renal: HEMORRAGIA interna']], ko: 60 },
+  { part: 'chest', p: [0, 0.3, -0.1], r: 0.06, base: 72, name: 'Coluna', org: 'vértebras / medula', fx: [[30, 'dor forte'], [70, 'risco de lesão na coluna']] },
+  { part: 'torso', p: [0, -0.06, 0.1], r: 0.06, base: 86, name: 'Virilha', org: 'região genital', fx: [[25, 'dor forte, se curva'], [50, 'dor incapacitante por minutos']], ko: 70 },
+  { part: 'knee0', p: [0, 0, 0.06], r: 0.06, base: 76, name: 'Joelho esquerdo', org: 'joelho / ligamentos', fx: [[30, 'perna falha'], [60, 'ligamento rompido: não consegue andar'], [85, 'joelho deslocado']] },
+  { part: 'knee1', p: [0, 0, 0.06], r: 0.06, base: 76, name: 'Joelho direito', org: 'joelho / ligamentos', fx: [[30, 'perna falha'], [60, 'ligamento rompido: não consegue andar'], [85, 'joelho deslocado']] },
+  { part: 'hip0', p: [0.05, -0.25, 0.02], r: 0.08, base: 38, name: 'Coxa esquerda (lateral)', org: 'músculo + nervo da coxa', fx: [[25, 'perna adormece por um tempo'], [60, 'perna paralisa por alguns minutos']] },
+  { part: 'hip1', p: [-0.05, -0.25, 0.02], r: 0.08, base: 38, name: 'Coxa direita (lateral)', org: 'músculo + nervo da coxa', fx: [[25, 'perna adormece por um tempo'], [60, 'perna paralisa por alguns minutos']] },
+  { part: 'knee0', p: [0, -0.2, 0.05], r: 0.05, base: 32, name: 'Canela esquerda', org: 'tíbia', fx: [[20, 'dor forte'], [75, 'tíbia trincada']] },
+  { part: 'knee1', p: [0, -0.2, 0.05], r: 0.05, base: 32, name: 'Canela direita', org: 'tíbia', fx: [[20, 'dor forte'], [75, 'tíbia trincada']] },
+  { part: 'el0', p: [0, 0, 0], r: 0.05, base: 40, name: 'Cotovelo esquerdo', org: 'articulação / nervo ulnar', fx: [[20, 'choque no braço ("osso do riso")'], [70, 'cotovelo lesionado']] },
+  { part: 'el1', p: [0, 0, 0], r: 0.05, base: 40, name: 'Cotovelo direito', org: 'articulação / nervo ulnar', fx: [[20, 'choque no braço ("osso do riso")'], [70, 'cotovelo lesionado']] }
+];
+function vzPart(d, key) {
+  if (key === 'head') return d.head; if (key === 'chest') return d.chest; if (key === 'torso') return d.torso;
+  if (key.startsWith('knee')) return d.legs[+key[4]].knee; if (key.startsWith('hip')) return d.legs[+key[3]].hip;
+  if (key.startsWith('el')) return d.arms[+key[2]].el; return d.root;
+}
+const infoPanel = new Panel(0.85, 0.62); scene.add(infoPanel.mesh); infoPanel.mesh.visible = false;
+let acuMarkers = [];
+function showAcuMarkers(on) {
+  acuMarkers.forEach(m => scene.remove(m)); acuMarkers = [];
+  if (!on) return;
+  for (const pt of POINTS) { const m = new THREE.Mesh(new THREE.SphereGeometry(0.018, 10, 8), new THREE.MeshBasicMaterial({ color: 0x7dff6a, depthTest: false })); m.renderOrder = 6; m.userData.pt = pt; scene.add(m); acuMarkers.push(m); }
+}
+function startVital() {
+  mode = 'vital'; resetScene();
+  dummy.pose = { arms: 'relaxed', still: true };
+  placeDummy(dummy, 1.0, 0);
+  S = { base: dummy.root.position.clone(), organs: true, acu: false, acc: 0, log: [], hits: 0, cd: [0, 0] };
+  dummy.phys = { off: new THREE.Vector3(), vel: new THREE.Vector3(), tx: 0, tz: 0, vx: 0, vz: 0 };
+  setOrgans(true);
+  panel.mesh.position.copy(at(0.8, -0.8, frame.headY - 0.2)); panel.mesh.lookAt(frame.pos.x, frame.headY, frame.pos.z);
+  infoPanel.mesh.visible = true; infoPanel.mesh.position.copy(at(0.95, 0.85, frame.headY - 0.05)); infoPanel.mesh.lookAt(frame.pos.x, frame.headY, frame.pos.z);
+  vitalHud(); drawInfo();
+}
+function vitalHud() {
+  panel.draw('Órgãos vitais', ['Bata no boneco: a força (velocidade da luva) e o lugar dão a % de chance de incapacitar. O resultado aparece no painel da direita.', 'Segure o GATILHO perto da mão, perna, cabeça ou peito dele pra agarrar e puxar.'], grid([
+    [S.organs ? 'Órgãos: ligado' : 'Órgãos: desligado', 'vorg'], [S.acu ? 'Pontos: ligado' : 'Pontos: desligado', 'vacu'],
+    ['Zerar', 'vzero', true], ['Menu', 'menu', true]], 400));
+}
+function drawInfo() {
+  const lines = [`Incapacitação acumulada: ${Math.round(S.acc)}%`];
+  if (!S.log.length) lines.push('Nenhum golpe ainda.');
+  S.log.slice(0, 3).forEach((l, i) => lines.push((i ? '' : '▶ ') + l));
+  infoPanel.draw(S.log.length ? `Golpe ${S.hits}` : 'Resultado', lines, []);
+}
+function scoreHit(g) {
+  const d = dummy, sc = d.root.scale.x;
+  let best = null, bestN = 1e9;
+  for (const z of VZ) {
+    const wp = vzPart(d, z.part).localToWorld(new THREE.Vector3(...z.p));
+    const n = g.pos.distanceTo(wp) / (z.r * sc + 0.03);
+    if (n < 1 && n < bestN) { bestN = n; best = z; }
+  }
+  // não pegou zona especial: braço/corpo genérico
+  if (!best) {
+    const hc = d.head.getWorldPosition(new THREE.Vector3()), cc = d.chestBox.getWorldPosition(new THREE.Vector3());
+    if (g.pos.distanceTo(hc) < 0.17 * sc) best = { base: 30, name: 'Cabeça (lateral/topo)', org: 'crânio', fx: [[20, 'zonzo leve'], [60, 'pode cair']] };
+    else if (g.pos.distanceTo(cc) < 0.3 * sc) best = { base: 18, name: 'Tronco', org: 'músculos do tronco', fx: [[0, 'pouco efeito']] };
+    else return null;
+  }
+  const v = renderer.xr.isPresenting ? g.speed : 5;
+  const f = THREE.MathUtils.clamp((v - 1.5) / 6, 0, 1);
+  const pct = Math.round(best.base * (0.15 + 0.85 * f));
+  let eff = best.fx[0][1]; for (const [min, t] of best.fx) if (pct >= min) eff = t;
+  // ponto de acupressão perto?
+  let acu = '';
+  for (const pt of POINTS) { if (pointWorld(d, pt).distanceTo(g.pos) < 0.05 * sc) { acu = ` • Ponto ${pt.id}: é ponto de cura, não de nocaute; o efeito acima vem da região.`; break; } }
+  const forca = v < 3 ? 'fraco' : v < 5.5 ? 'médio' : 'forte';
+  return { z: best, pct, eff, ko: best.ko && pct >= best.ko, text: `${best.name}: ${pct}% • ${eff}. Afeta: ${best.org}. Golpe ${forca} (${v.toFixed(1)} m/s).${acu}` };
+}
+function updateVital(dt) {
+  const d = dummy, P = d.phys; if (!P) return;
+  // física simples: o boneco é tipo um saco de pancada com mola
+  if (!(d.grab && d.grab.type === 'body')) {
+    P.vel.addScaledVector(P.off, -35 * dt).multiplyScalar(Math.max(0, 1 - 7 * dt));
+    P.off.addScaledVector(P.vel, dt);
+  }
+  P.vx += (-30 * P.tx - 6 * P.vx) * dt; P.vz += (-30 * P.tz - 6 * P.vz) * dt;
+  P.tx = THREE.MathUtils.clamp(P.tx + P.vx * dt, -0.6, 0.6); P.tz = THREE.MathUtils.clamp(P.tz + P.vz * dt, -0.6, 0.6);
+  d.root.position.copy(S.base).add(P.off);
+  if (S.acu) acuMarkers.forEach(m => m.position.copy(pointWorld(d, m.userData.pt)));
+  // agarrar
+  const gr = d.grab;
+  if (gr) {
+    const g = gloves[gr.gi]; const gp = g.pos.clone();
+    const inv = d.root.quaternion.clone().invert();
+    if (gr.type === 'arm') {
+      gr.local = d.chest.worldToLocal(gp.clone());
+      const sh = d.arms[gr.i].sh.getWorldPosition(new THREE.Vector3());
+      const ex = gp.distanceTo(sh) - 0.6 * d.root.scale.x;
+      if (ex > 0) { const dir = gp.clone().sub(sh).setY(0).normalize(); P.vel.addScaledVector(dir, ex * 25 * dt); pullTilt(P, dir.applyQuaternion(inv), ex * 3 * dt); }
+    } else if (gr.type === 'leg') {
+      const hip = d.legs[gr.i].hip;
+      const lp = d.body.worldToLocal(gp.clone()).sub(hip.position);
+      lp.y = Math.min(lp.y, 0.25); gr.dir = lp.normalize();
+    } else if (gr.type === 'head') {
+      const hc = d.head.getWorldPosition(new THREE.Vector3());
+      const dl = gp.clone().sub(hc).applyQuaternion(inv);
+      gr.yaw = THREE.MathUtils.clamp(Math.atan2(dl.x, Math.max(0.05, Math.abs(dl.z))) * (dl.z < 0 ? -1 : 1), -1.1, 1.1);
+      gr.pitch = THREE.MathUtils.clamp(-Math.atan2(dl.y, Math.hypot(dl.x, dl.z)), -0.9, 0.9);
+      const ex = dl.length() - 0.12;
+      if (ex > 0) pullTilt(P, dl.clone().setY(0).normalize(), ex * 4 * dt);
+    } else if (gr.type === 'body') {
+      const off = gp.sub(gr.start).setY(0); if (off.length() > 0.6) off.setLength(0.6);
+      P.off.copy(off); P.vel.set(0, 0, 0);
+    }
+  }
+  // golpes
+  gloves.forEach((g, i) => {
+    S.cd[i] -= dt;
+    if (!g.active || S.cd[i] > 0 || (gr && gr.gi === i)) return;
+    if (renderer.xr.isPresenting && g.speed < 1.2) return;
+    const r = scoreHit(g); if (!r) return;
+    S.cd[i] = 0.35; S.hits++;
+    S.acc = Math.min(100, Math.max(S.acc, r.pct) + r.pct * 0.12);
+    S.log.unshift((r.ko ? 'NOCAUTE! ' : '') + r.text); S.log = S.log.slice(0, 5);
+    drawInfo();
+    beep(r.ko ? 1200 : 500 + r.pct * 6, r.ko ? 0.2 : 0.06); pulse(0.4 + r.pct / 200, 40 + r.pct);
+    // empurrão
+    const push = g.vel.clone().setY(0); const sp = Math.min(push.length(), 9); if (sp > 0.01) push.setLength(sp);
+    P.vel.addScaledVector(push, 0.07);
+    const h = THREE.MathUtils.clamp((g.pos.y - S.base.y) / 1.7, 0.1, 1);
+    const dl = push.clone().applyQuaternion(d.root.quaternion.clone().invert());
+    P.vx += dl.z * h * 0.35; P.vz += -dl.x * h * 0.35;
+    if (r.z.part === 'head') d.headKnock = 0.4 * (r.pct / 100) + 0.1;
+  });
+}
+function pullTilt(P, dirLocal, k) { P.vx += dirLocal.z * k * 10; P.vz += -dirLocal.x * k * 10; }
+function tryGrab(gi) {
+  const d = dummy, g = gloves[gi], sc = d.root.scale.x;
+  const c = [];
+  d.arms.forEach((a, i) => c.push({ type: 'arm', i, p: a.hand.getWorldPosition(new THREE.Vector3()), r: 0.15 }));
+  d.arms.forEach((a, i) => c.push({ type: 'arm', i, p: a.el.getWorldPosition(new THREE.Vector3()), r: 0.12 }));
+  d.legs.forEach((l, i) => { c.push({ type: 'leg', i, p: l.knee.getWorldPosition(new THREE.Vector3()), r: 0.15 }); c.push({ type: 'leg', i, p: l.foot.getWorldPosition(new THREE.Vector3()), r: 0.15 }); });
+  c.push({ type: 'head', p: d.head.getWorldPosition(new THREE.Vector3()), r: 0.17 });
+  c.push({ type: 'head', p: d.chest.localToWorld(new THREE.Vector3(0, 0.56, 0)), r: 0.1 });
+  c.push({ type: 'body', p: d.chestBox.getWorldPosition(new THREE.Vector3()), r: 0.3 });
+  let best = null, bn = 1e9;
+  for (const k of c) { const n = g.pos.distanceTo(k.p) / (k.r * sc); if (n < 1 && n < bn) { bn = n; best = k; } }
+  if (!best) return;
+  d.grab = { type: best.type, i: best.i, gi, start: g.pos.clone().sub(d.phys.off) };
+  if (best.type === 'body') d.grab.start = g.pos.clone().sub(d.phys.off).setY(0);
+  pulse(0.5, 40); beep(600, 0.03);
+}
+function releaseGrab(o) {
+  const d = dummy; if (!d.grab) return;
+  const gi = o.handedness === 'left' ? 0 : o.handedness === 'right' ? 1 : o.side;
+  if (d.grab.gi === gi) { if (d.grab.type === 'body') d.phys.vel.copy(gloves[gi].vel).setY(0).multiplyScalar(0.5); d.grab = null; }
+}
+// ------------------------------------------------------------------ apontar e clicar no painel
+const ray = new THREE.Raycaster(); ray.params.Line.threshold = 0.002; const tmpM = new THREE.Matrix4();
+function pointerClick(src, o) {
+  tmpM.identity().extractRotation(src.matrixWorld);
+  ray.ray.origin.setFromMatrixPosition(src.matrixWorld); ray.ray.direction.set(0, 0, -1).applyMatrix4(tmpM);
+  const hit = ray.intersectObject(panel.mesh)[0];
+  if (hit) { const i = panel.hitUV(hit.uv); if (i >= 0) act(panel.buttons[i].action); return; }
+  if (mode === 'vital' && o) tryGrab(o.handedness === 'left' ? 0 : o.handedness === 'right' ? 1 : o.side);
+}
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (renderer.xr.isPresenting) return;
+  const m = new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  ray.setFromCamera(m, camera);
+  const hit = ray.intersectObject(panel.mesh)[0];
+  if (hit) { const i = panel.hitUV(hit.uv); if (i >= 0) { act(panel.buttons[i].action); return; } }
+  // soco com o mouse: a luva vai até o ponto clicado no boneco (ou marcador)
+  const objs = [...markers, dummy.root]; const h2 = ray.intersectObjects(objs, true)[0];
+  if (h2) { const uh = h2.object.userData.hand ?? h2.object.parent?.userData?.hand; const g = gloves[uh !== undefined ? uh : e.button === 2 ? 1 : (S.cur && S.cur.hand === 1 ? 1 : 0)]; desktopGlove[g === gloves[0] ? 0 : 1].copy(h2.point); g.deskHold = 0.25; }
+});
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+const keys = {};
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+// ------------------------------------------------------------------ VR
+async function startXR(kind) {
+  beep(600, 0.02, 0.01);
+  if (!navigator.xr) { msg('Este navegador não tem WebXR. Abra no navegador do Quest, por um link https.'); return; }
+  try {
+    const ok = await navigator.xr.isSessionSupported(kind);
+    if (!ok) { msg(kind === 'immersive-ar' ? 'Modo com a sua sala não suportado aqui. Tente "Entrar em VR".' : 'VR não suportado aqui. No Quest, abra a página por um link https.'); return; }
+    const s = await navigator.xr.requestSession(kind, { optionalFeatures: ['local-floor', 'hand-tracking'] });
+    setAR(kind === 'immersive-ar');
+    await renderer.xr.setSession(s);
+    s.addEventListener('end', () => { setAR(false); calibrateSoon = 2; });
+    calibrateSoon = 30;
+  } catch (e) { setAR(false); msg('Não deu pra entrar: ' + e.message); }
+}
+$('#ar').addEventListener('click', () => startXR('immersive-ar'));
+$('#vr').addEventListener('click', () => startXR('immersive-vr'));
+$('#help').addEventListener('click', () => { mode = 'menu'; placePanel('center'); panel.draw('Como usar', ['No Quest: segure os controles (ou use as mãos). Aponte o raio pro painel e aperte o gatilho pra escolher.', 'Socos contam quando a luva entra no alvo com velocidade. Defesa: a luva (ou o antebraço) na frente do golpe bloqueia; tirar a cabeça da linha esquiva.', 'Segurança: prefira "Entrar com a minha sala" pra ver os móveis, libere 1,5 m em volta e pare se cansar.'], grid([['Voltar', 'menu', true]], 520, 1)); });
+let calibrateSoon = 1;
+// ------------------------------------------------------------------ loop
+const clock = new THREE.Clock();
+const tmp = new THREE.Vector3();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const xr = renderer.xr.isPresenting;
+  // desktop: esquiva/abaixa
+  if (!xr) {
+    const tx = (keys.KeyA ? -0.32 : 0) + (keys.KeyD ? 0.32 : 0), ty = keys.KeyS ? -0.32 : 0;
+    deskOffset.lerp(new THREE.Vector3(tx, ty, 0), 0.3);
+    camera.position.set(deskOffset.x, 1.6 + deskOffset.y, 0);
+    camera.lookAt(deskOffset.x * 0.3, 1.45 + deskOffset.y * 0.5, -1);
+  }
+  const xc = xr ? renderer.xr.getCamera() : camera;
+  xc.getWorldPosition(head);
+  if (calibrateSoon > 0 && --calibrateSoon === 0) calibrate();
+  // luvas
+  gloves.forEach((g, i) => {
+    g.prev.copy(g.pos);
+    let have = false;
+    if (xr) {
+      const c = controllers.find(o => o.handedness === (i === 0 ? 'left' : 'right')) || controllers[i];
+      const j = c.hand.joints?.['middle-finger-metacarpal'];
+      if (j && j.visible) { j.getWorldPosition(g.pos); have = true; }
+      else if (c.grip.visible !== false && c.gamepad) { c.grip.getWorldPosition(g.pos); have = true; }
+      c.line.visible = mode === 'menu' || mode === 'read' || true;
+    } else {
+      const guard = keys.Space;
+      const rest = camera.localToWorld(new THREE.Vector3(i === 0 ? -0.12 : 0.12, guard ? -0.04 : -0.35, guard ? -0.22 : -0.3));
+      if (g.deskHold > 0) { g.deskHold -= dt; g.pos.lerp(desktopGlove[i], 0.6); } else g.pos.lerp(rest, 0.35);
+      have = true;
+    }
+    g.active = have; g.m.visible = have; g.m.position.copy(g.pos);
+    g.vel.subVectors(g.pos, g.prev).divideScalar(Math.max(dt, 1e-3)); g.speed = g.vel.length();
+  });
+  // hover no painel
+  if (xr) {
+    let hv = -1; for (const o of controllers) { tmpM.identity().extractRotation(o.c.matrixWorld); ray.ray.origin.setFromMatrixPosition(o.c.matrixWorld); ray.ray.direction.set(0, 0, -1).applyMatrix4(tmpM); const h = ray.intersectObject(panel.mesh)[0]; if (h) hv = panel.hitUV(h.uv); }
+    panel.setHover(hv);
+  }
+  // modos
+  if (mode === 'targets') updateTargets(dt);
+  else if (mode === 'defense') updateDefense(dt);
+  else if (mode === 'spar') updateSpar(dt);
+  else if (mode === 'beat') updateBeat(dt);
+  else if (mode === 'dodgeR') updateDodgeR(dt);
+  else if (mode === 'mix') updateMix(dt);
+  else if (mode === 'vital') updateVital(dt);
+  else if (mode === 'points') updatePoints();
+  // aproximação lenta (cenas de leitura)
+  for (const d of [dummy, ...extras]) {
+    if (d.root.visible && d.approach > 0 && mode === 'read') {
+      const to = tmp.set(frame.pos.x - d.root.position.x, 0, frame.pos.z - d.root.position.z);
+      if (to.length() > 1.05) d.root.position.add(to.normalize().multiplyScalar(0.18 * dt));
+    }
+    d.update(dt);
+  }
+  flashMesh.material.opacity = Math.max(0, flashMesh.material.opacity - dt * 1.5);
+  renderer.render(scene, camera);
+});
+menu();
+window.__app = { POINTS, pointWorld, marker, THREE, camera, ray, act, get mode() { return mode; }, get S() { return S; }, gloves, dummy };
+}
+</script>
+</body>
+</html>
